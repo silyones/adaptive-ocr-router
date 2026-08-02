@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# uv
+.uv/
+
+# Project-specific: IAM raw dataset files (keep directory via .gitkeep)
+datasets/IAM/*
+!datasets/IAM/.gitkeep
+
+# Generated evaluation outputs
+results/*.csv
+
+# Local CUDA wheel downloads
+.wheels/
