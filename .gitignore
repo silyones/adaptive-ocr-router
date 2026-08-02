@@ -39,9 +39,11 @@ env/
 # uv
 .uv/
 
-# Project-specific: IAM raw dataset files (keep directory via .gitkeep)
-datasets/IAM/*
+# Project-specific: IAM cached images / labels (keep loader + directory)
+datasets/IAM/images/
+datasets/IAM/ground_truth.csv
 !datasets/IAM/.gitkeep
+!datasets/IAM/load_iam.py
 
 # Generated evaluation outputs
 results/*.csv
