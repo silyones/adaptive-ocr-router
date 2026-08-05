@@ -50,3 +50,6 @@ results/*.csv
 
 # Local CUDA wheel downloads
 .wheels/
+
+
+essay.md
