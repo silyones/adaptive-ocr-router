@@ -7,6 +7,11 @@ from pathlib import Path
 import pytesseract
 from PIL import Image
 
+# Windows installer is often present but not yet on PATH.
+_TESSERACT_EXE = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+if _TESSERACT_EXE.exists():
+    pytesseract.pytesseract.tesseract_cmd = str(_TESSERACT_EXE)
+
 
 def run_tesseract(image_path: str) -> dict:
     """Run Tesseract on an image and return text plus mean word confidence."""
