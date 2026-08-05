@@ -40,7 +40,8 @@ def _get_ocr() -> Any:
         import torch  # noqa: F401
         from paddleocr import PaddleOCR
 
-        _ocr = PaddleOCR(lang="en")
+        # paddlepaddle 2.6.x + paddleocr 2.x is the stable Windows CPU combo.
+        _ocr = PaddleOCR(lang="en", show_log=False)
     return _ocr
 
 
