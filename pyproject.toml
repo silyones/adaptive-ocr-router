@@ -36,3 +36,8 @@ dependencies = [
 [tool.uv.sources]
 torch = { path = ".wheels/torch-2.13.0+cu126-cp311-cp311-win_amd64.whl" }
 torchvision = { path = ".wheels/torchvision-0.28.0+cu126-cp311-cp311-win_amd64.whl" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
