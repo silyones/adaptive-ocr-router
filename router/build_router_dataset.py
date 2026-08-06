@@ -1,7 +1,7 @@
 """Build router training CSV: image features + per-engine CER labels.
 
-Long-run safety: --resume (skip done image_paths via sidecar), checkpoints with
-ETA, per-engine try/except → build_errors.log, and --engines selection.
+Resume is per-engine-aware: existing rows are updated in place to fill NaN
+CER columns for engines listed in --engines (e.g. backfill trocr later).
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import traceback
 from datetime import timedelta
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
@@ -75,8 +74,18 @@ def _parse_engines(raw: str) -> list[str]:
     unknown = sorted(set(engines) - set(ENGINE_RUNNERS))
     if unknown:
         raise ValueError(f"Unknown engines: {unknown}. Choose from {sorted(ENGINE_RUNNERS)}")
-    # Preserve canonical order for stable summary output.
     return [e for e in DEFAULT_ENGINES if e in engines]
+
+
+def _is_missing(value: object) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str) and value.strip() == "":
+        return True
+    try:
+        return bool(pd.isna(value))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _log_error(error_log: Path, image_rel: str, engine: str, exc: BaseException) -> None:
@@ -104,54 +113,78 @@ def _safe_cer(
         return 1.0
 
 
-def _load_done_paths(output_path: Path) -> set[str]:
-    """Paths already completed (sidecar). CSV schema stays feature/CER-only."""
+def _empty_record() -> dict:
+    record = {key: math.nan for key in FEATURE_KEYS}
+    for col in CER_COLUMNS.values():
+        record[col] = math.nan
+    return record
+
+
+def _load_store(output_path: Path) -> tuple[dict[str, dict], list[str]]:
+    """Load existing rows keyed by image_path (sidecar aligns 1:1 with CSV rows)."""
     sidecar = _paths_sidecar(output_path)
-    done: set[str] = set()
-    if sidecar.exists():
-        for line in sidecar.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                done.add(line)
-        return done
+    records: dict[str, dict] = {}
+    order: list[str] = []
 
-    # Legacy fallback: only row count (no path identity).
-    if output_path.exists():
-        try:
-            n = len(pd.read_csv(output_path))
+    if not output_path.exists() or not sidecar.exists():
+        if output_path.exists() and not sidecar.exists():
             print(
-                f"[warn] No {sidecar.name}; cannot skip by image_path. "
-                f"Found {n} CSV rows — use a fresh run or keep the .paths sidecar."
+                f"[warn] Missing {sidecar.name}; cannot map rows to image_paths. "
+                "Starting with an empty in-memory store for resume updates."
             )
-        except Exception:  # noqa: BLE001
-            pass
-    return done
+        return records, order
+
+    df = pd.read_csv(output_path)
+    paths = [
+        line.strip()
+        for line in sidecar.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(paths) != len(df):
+        print(
+            f"[warn] CSV rows ({len(df)}) != paths ({len(paths)}); "
+            f"using min length={min(len(df), len(paths))}"
+        )
+    n = min(len(df), len(paths))
+    for i in range(n):
+        image_rel = paths[i]
+        row = df.iloc[i]
+        record = _empty_record()
+        for key in FEATURE_KEYS:
+            record[key] = float(row[key]) if key in row and not _is_missing(row[key]) else math.nan
+        for col in CER_COLUMNS.values():
+            if col in row and not _is_missing(row[col]):
+                record[col] = float(row[col])
+            else:
+                record[col] = math.nan
+        records[image_rel] = record
+        order.append(image_rel)
+    return records, order
 
 
-def _append_checkpoint(
-    output_path: Path,
-    rows: list[dict],
-    image_rels: list[str],
-    *,
-    write_header: bool,
-) -> None:
+def _write_store(output_path: Path, records: dict[str, dict], order: list[str]) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     sidecar = _paths_sidecar(output_path)
-
-    with output_path.open("a", newline="", encoding="utf-8") as f:
+    with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
-        if write_header:
-            writer.writeheader()
-        for row in rows:
-            writer.writerow({col: row[col] for col in COLUMNS})
-
-    with sidecar.open("a", encoding="utf-8") as f:
-        for rel in image_rels:
-            f.write(rel + "\n")
+        writer.writeheader()
+        for image_rel in order:
+            row = records[image_rel]
+            writer.writerow({col: row.get(col, math.nan) for col in COLUMNS})
+    sidecar.write_text("\n".join(order) + ("\n" if order else ""), encoding="utf-8")
 
 
 def _format_duration(seconds: float) -> str:
     return str(timedelta(seconds=int(max(0, seconds))))
+
+
+def _missing_engines(record: dict, engines: list[str]) -> list[str]:
+    missing: list[str] = []
+    for engine in engines:
+        col = CER_COLUMNS[engine]
+        if _is_missing(record.get(col)):
+            missing.append(engine)
+    return missing
 
 
 def _print_summary(output_path: Path, engines: list[str]) -> None:
@@ -167,7 +200,6 @@ def _print_summary(output_path: Path, engines: list[str]) -> None:
     print("\n=== Summary stats ===")
     print(f"rows: {len(df)}")
 
-    cer_cols = [CER_COLUMNS[e] for e in engines if CER_COLUMNS[e] in df.columns]
     for engine in engines:
         col = CER_COLUMNS[engine]
         if col not in df.columns:
@@ -180,8 +212,7 @@ def _print_summary(output_path: Path, engines: list[str]) -> None:
         mean_cer = float(series.mean())
         pct_zero = float((series == 0.0).mean() * 100.0)
 
-        # Lowest CER among engines that have a finite score on that row.
-        available = [CER_COLUMNS[e] for e in engines if CER_COLUMNS[e] in df.columns]
+        available = [CER_COLUMNS[e] for e in DEFAULT_ENGINES if CER_COLUMNS[e] in df.columns]
         sub = df[available].apply(pd.to_numeric, errors="coerce")
         winners = sub.idxmin(axis=1, skipna=True)
         pct_best = float((winners == col).mean() * 100.0)
@@ -214,96 +245,97 @@ def build_router_dataset(
         gt = gt.head(limit)
 
     if resume:
-        done_paths = _load_done_paths(output_path)
-        before = len(gt)
-        gt = gt[~gt["image_path"].astype(str).isin(done_paths)].reset_index(drop=True)
+        records, order = _load_store(output_path)
         print(
-            f"Resume: skipping {before - len(gt)} already-done image_paths "
-            f"({len(done_paths)} recorded in {_paths_sidecar(output_path).name})"
+            f"Resume: loaded {len(order)} existing rows from {output_path.name} "
+            f"(per-engine backfill enabled)"
         )
-        write_header = not output_path.exists() or output_path.stat().st_size == 0
     else:
-        # Fresh run: replace outputs so we don't mix schemas/jobs.
         if output_path.exists():
             output_path.unlink()
         sidecar = _paths_sidecar(output_path)
         if sidecar.exists():
             sidecar.unlink()
-        write_header = True
+        records, order = {}, []
         print(f"Fresh run with engines={engines}")
 
-    if gt.empty:
+    # Build worklist: new rows or rows with missing requested engine CERs.
+    work: list[tuple[str, str, list[str], bool]] = []
+    skipped = 0
+    for _, row in gt.iterrows():
+        image_rel = str(row["image_path"])
+        ground_truth = str(row["text"])
+        if image_rel not in records:
+            work.append((image_rel, ground_truth, list(engines), True))
+        else:
+            missing = _missing_engines(records[image_rel], engines)
+            if missing:
+                work.append((image_rel, ground_truth, missing, False))
+            else:
+                skipped += 1
+
+    print(
+        f"Plan: {len(work)} images to process "
+        f"({sum(1 for *_, is_new in work if is_new)} new, "
+        f"{sum(1 for *_, is_new in work if not is_new)} backfill), "
+        f"{skipped} already complete for {engines}"
+    )
+
+    if not work:
         print("Nothing left to process.")
-        _print_summary(output_path, engines)
+        _print_summary(output_path, list(DEFAULT_ENGINES))
         return output_path
 
-    pending_rows: list[dict] = []
-    pending_paths: list[str] = []
     completed_this_run = 0
     t0 = time.perf_counter()
-    total = len(gt)
+    total = len(work)
 
-    for _, row in tqdm(gt.iterrows(), total=total, desc="Building router dataset"):
-        image_rel = str(row["image_path"])
+    for image_rel, ground_truth, needed_engines, is_new in tqdm(
+        work, total=total, desc="Building router dataset"
+    ):
         image_path = _resolve_image_path(image_rel)
-        ground_truth = str(row["text"])
 
-        features = extract_features(str(image_path))
-        record = {key: float(features[key]) for key in FEATURE_KEYS}
+        if is_new:
+            record = _empty_record()
+            features = extract_features(str(image_path))
+            for key in FEATURE_KEYS:
+                record[key] = float(features[key])
+            # Engines not requested stay NaN on new rows.
+            records[image_rel] = record
+            order.append(image_rel)
+        else:
+            record = records[image_rel]
 
-        for name, cer_col in CER_COLUMNS.items():
-            if name in engines:
-                record[cer_col] = _safe_cer(
-                    name,
-                    image_rel,
-                    image_path,
-                    ground_truth,
-                    ENGINE_RUNNERS[name],
-                    error_log,
-                )
-            else:
-                record[cer_col] = math.nan
-
-        pending_rows.append(record)
-        pending_paths.append(image_rel)
-
-        if len(pending_rows) >= checkpoint_every:
-            _append_checkpoint(
-                output_path,
-                pending_rows,
-                pending_paths,
-                write_header=write_header,
+        for name in needed_engines:
+            record[CER_COLUMNS[name]] = _safe_cer(
+                name,
+                image_rel,
+                image_path,
+                ground_truth,
+                ENGINE_RUNNERS[name],
+                error_log,
             )
-            write_header = False
-            completed_this_run += len(pending_rows)
-            pending_rows.clear()
-            pending_paths.clear()
 
+        completed_this_run += 1
+        if completed_this_run % checkpoint_every == 0 or completed_this_run == total:
+            _write_store(output_path, records, order)
             elapsed = time.perf_counter() - t0
             rate = completed_this_run / elapsed if elapsed > 0 else 0.0
             remaining = total - completed_this_run
             eta = remaining / rate if rate > 0 else float("inf")
             print(
-                f"[checkpoint] wrote {completed_this_run}/{total} this run | "
+                f"[checkpoint] processed {completed_this_run}/{total} this run | "
                 f"elapsed={_format_duration(elapsed)} | "
                 f"ETA={_format_duration(eta) if math.isfinite(eta) else 'n/a'}"
             )
 
-    if pending_rows:
-        _append_checkpoint(
-            output_path,
-            pending_rows,
-            pending_paths,
-            write_header=write_header,
-        )
-        completed_this_run += len(pending_rows)
-
     elapsed = time.perf_counter() - t0
     print(
         f"Wrote training rows to {output_path} "
-        f"(+{completed_this_run} this run, elapsed={_format_duration(elapsed)})"
+        f"(touched {completed_this_run} images this run, "
+        f"elapsed={_format_duration(elapsed)}, total_rows={len(order)})"
     )
-    _print_summary(output_path, engines)
+    _print_summary(output_path, list(DEFAULT_ENGINES))
     return output_path
 
 
@@ -315,7 +347,7 @@ def main() -> None:
         "--limit",
         type=int,
         default=None,
-        help="Process at most N images (useful for smoke tests on the 4050).",
+        help="Process at most N images from ground_truth.csv.",
     )
     parser.add_argument(
         "--output",
@@ -327,14 +359,14 @@ def main() -> None:
         "--checkpoint-every",
         type=int,
         default=50,
-        help="Flush/append to CSV every N rows (default: 50).",
+        help="Rewrite CSV/sidecar every N processed images (default: 50).",
     )
     parser.add_argument(
         "--resume",
         action="store_true",
         help=(
-            "Skip image_paths already recorded in the .paths sidecar "
-            "(continues an interrupted run)."
+            "Update existing rows in place: only run --engines whose CER "
+            "cell is still NaN; skip images already complete for those engines."
         ),
     )
     parser.add_argument(
