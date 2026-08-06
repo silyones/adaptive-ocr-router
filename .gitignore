@@ -50,6 +50,8 @@ results/*.csv
 
 # Router training table (large / regenerable)
 router/router_training_data.csv
+router/router_training_data.csv.paths
+router/build_errors.log
 
 # Local CUDA wheel downloads
 .wheels/
