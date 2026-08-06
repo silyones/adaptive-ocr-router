@@ -45,13 +45,22 @@ datasets/IAM/ground_truth.csv
 !datasets/IAM/.gitkeep
 !datasets/IAM/load_iam.py
 
+# Custom / augmented images (regenerable)
+datasets/custom/images/
+datasets/custom/ground_truth.csv
+
 # Generated evaluation outputs
 results/*.csv
+results/*.png
 
-# Router training table (large / regenerable)
+# Router training table / model (large / regenerable)
 router/router_training_data.csv
 router/router_training_data.csv.paths
+router/router_training_data_custom.csv
+router/router_training_data_custom.csv.paths
 router/build_errors.log
+router/build_errors_custom.log
+router/router_model.joblib
 
 # Local CUDA wheel downloads
 .wheels/

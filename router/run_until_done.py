@@ -35,6 +35,13 @@ def main() -> None:
     parser.add_argument("--engines", type=str, default="tesseract,paddle,trocr")
     parser.add_argument("--error-log", type=Path, default=None)
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default="iam",
+        choices=("iam", "custom"),
+        help='Forwarded to builder: "iam" or "custom" (default: iam).',
+    )
+    parser.add_argument(
         "--max-images-per-run",
         type=int,
         default=300,
@@ -50,6 +57,8 @@ def main() -> None:
         cmd: list[str] = [
             sys.executable,
             str(BUILDER),
+            "--dataset",
+            args.dataset,
             "--max-images-per-run",
             str(args.max_images_per_run),
             "--checkpoint-every",
