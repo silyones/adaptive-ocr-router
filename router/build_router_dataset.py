@@ -2,12 +2,17 @@
 
 Resume is per-engine-aware: existing rows are updated in place to fill NaN
 CER columns for engines listed in --engines (e.g. backfill trocr later).
+
+Long unattended runs on memory-constrained machines should use
+--max-images-per-run (default 300) plus router/run_until_done.py so each
+subprocess stays short-lived and the OS can reclaim fragmented RAM.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import math
 import sys
 import time
@@ -32,6 +37,9 @@ IAM_DIR = ROOT / "datasets" / "IAM"
 GROUND_TRUTH_CSV = IAM_DIR / "ground_truth.csv"
 DEFAULT_OUTPUT = ROOT / "router" / "router_training_data.csv"
 DEFAULT_ERROR_LOG = ROOT / "router" / "build_errors.log"
+
+# Exit code that tells run_until_done.py to relaunch a fresh process.
+RESTART_EXIT_CODE = 42
 
 FEATURE_KEYS = (
     "blur",
@@ -88,10 +96,43 @@ def _is_missing(value: object) -> bool:
         return False
 
 
+def _rss_mb() -> float | None:
+    try:
+        import psutil
+
+        return psutil.Process().memory_info().rss / (1024 * 1024)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _format_rss() -> str:
+    rss = _rss_mb()
+    return f"{rss:.1f} MB" if rss is not None else "n/a"
+
+
+def _cleanup_memory() -> None:
+    """Ask Python/CUDA to reclaim memory after each image."""
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _log_error(error_log: Path, image_rel: str, engine: str, exc: BaseException) -> None:
     error_log.parent.mkdir(parents=True, exist_ok=True)
     with error_log.open("a", encoding="utf-8") as f:
         f.write(f"\n---\nimage_path={image_rel}\nengine={engine}\nerror={exc!r}\n")
+        f.write(traceback.format_exc())
+
+
+def _log_image_error(error_log: Path, image_rel: str, exc: BaseException) -> None:
+    error_log.parent.mkdir(parents=True, exist_ok=True)
+    with error_log.open("a", encoding="utf-8") as f:
+        f.write(f"\n---\nimage_path={image_rel}\nstage=per_image\nerror={exc!r}\n")
         f.write(traceback.format_exc())
 
 
@@ -232,8 +273,12 @@ def build_router_dataset(
     resume: bool = False,
     engines: list[str] | None = None,
     error_log: Path = DEFAULT_ERROR_LOG,
-) -> Path:
+    max_images_per_run: int = 300,
+) -> int:
+    """Build/update the training CSV. Returns 0 when done, or RESTART_EXIT_CODE."""
     engines = list(engines) if engines else list(DEFAULT_ENGINES)
+    if max_images_per_run < 1:
+        raise ValueError("--max-images-per-run must be >= 1")
 
     if not GROUND_TRUTH_CSV.exists():
         raise FileNotFoundError(
@@ -278,13 +323,14 @@ def build_router_dataset(
         f"Plan: {len(work)} images to process "
         f"({sum(1 for *_, is_new in work if is_new)} new, "
         f"{sum(1 for *_, is_new in work if not is_new)} backfill), "
-        f"{skipped} already complete for {engines}"
+        f"{skipped} already complete for {engines} | "
+        f"max_images_per_run={max_images_per_run} | RSS={_format_rss()}"
     )
 
     if not work:
         print("Nothing left to process.")
         _print_summary(output_path, list(DEFAULT_ENGINES))
-        return output_path
+        return 0
 
     completed_this_run = 0
     t0 = time.perf_counter()
@@ -293,31 +339,47 @@ def build_router_dataset(
     for image_rel, ground_truth, needed_engines, is_new in tqdm(
         work, total=total, desc="Building router dataset"
     ):
-        image_path = _resolve_image_path(image_rel)
+        features = None
+        try:
+            image_path = _resolve_image_path(image_rel)
 
-        if is_new:
-            record = _empty_record()
-            features = extract_features(str(image_path))
-            for key in FEATURE_KEYS:
-                record[key] = float(features[key])
-            # Engines not requested stay NaN on new rows.
-            records[image_rel] = record
-            order.append(image_rel)
-        else:
-            record = records[image_rel]
+            if is_new:
+                record = _empty_record()
+                features = extract_features(str(image_path))
+                for key in FEATURE_KEYS:
+                    record[key] = float(features[key])
+                # Engines not requested stay NaN on new rows.
+                records[image_rel] = record
+                order.append(image_rel)
+            else:
+                record = records[image_rel]
 
-        for name in needed_engines:
-            record[CER_COLUMNS[name]] = _safe_cer(
-                name,
-                image_rel,
-                image_path,
-                ground_truth,
-                ENGINE_RUNNERS[name],
-                error_log,
-            )
+            for name in needed_engines:
+                record[CER_COLUMNS[name]] = _safe_cer(
+                    name,
+                    image_rel,
+                    image_path,
+                    ground_truth,
+                    ENGINE_RUNNERS[name],
+                    error_log,
+                )
+        except (MemoryError, Exception) as exc:  # noqa: BLE001 — never crash the run
+            print(f"[warn] per-image failure on {image_rel}: {exc}")
+            _log_image_error(error_log, image_rel, exc)
+        finally:
+            if features is not None:
+                del features
+            _cleanup_memory()
 
         completed_this_run += 1
-        if completed_this_run % checkpoint_every == 0 or completed_this_run == total:
+        hit_batch_limit = completed_this_run >= max_images_per_run
+        hit_checkpoint = (
+            completed_this_run % checkpoint_every == 0
+            or completed_this_run == total
+            or hit_batch_limit
+        )
+
+        if hit_checkpoint:
             _write_store(output_path, records, order)
             elapsed = time.perf_counter() - t0
             rate = completed_this_run / elapsed if elapsed > 0 else 0.0
@@ -326,17 +388,28 @@ def build_router_dataset(
             print(
                 f"[checkpoint] processed {completed_this_run}/{total} this run | "
                 f"elapsed={_format_duration(elapsed)} | "
-                f"ETA={_format_duration(eta) if math.isfinite(eta) else 'n/a'}"
+                f"ETA={_format_duration(eta) if math.isfinite(eta) else 'n/a'} | "
+                f"RSS={_format_rss()} | total_rows={len(order)}"
             )
+
+        if hit_batch_limit and completed_this_run < total:
+            print(
+                f"\n*** RESTART ME *** reached --max-images-per-run={max_images_per_run}. "
+                f"Checkpointed {len(order)} rows to {output_path}. "
+                f"Relaunch with --resume (or use router/run_until_done.py). "
+                f"exit_code={RESTART_EXIT_CODE} | RSS={_format_rss()}\n"
+            )
+            return RESTART_EXIT_CODE
 
     elapsed = time.perf_counter() - t0
     print(
         f"Wrote training rows to {output_path} "
         f"(touched {completed_this_run} images this run, "
-        f"elapsed={_format_duration(elapsed)}, total_rows={len(order)})"
+        f"elapsed={_format_duration(elapsed)}, total_rows={len(order)}, "
+        f"RSS={_format_rss()})"
     )
     _print_summary(output_path, list(DEFAULT_ENGINES))
-    return output_path
+    return 0
 
 
 def main() -> None:
@@ -381,16 +454,27 @@ def main() -> None:
         default=DEFAULT_ERROR_LOG,
         help=f"Failure log path (default: {DEFAULT_ERROR_LOG})",
     )
+    parser.add_argument(
+        "--max-images-per-run",
+        type=int,
+        default=300,
+        help=(
+            "Stop cleanly after this many images in the current process "
+            f"(default: 300; exit code {RESTART_EXIT_CODE} means relaunch with --resume)."
+        ),
+    )
     args = parser.parse_args()
 
-    build_router_dataset(
+    code = build_router_dataset(
         limit=args.limit,
         output_path=args.output,
         checkpoint_every=args.checkpoint_every,
         resume=args.resume,
         engines=_parse_engines(args.engines),
         error_log=args.error_log,
+        max_images_per_run=args.max_images_per_run,
     )
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":
