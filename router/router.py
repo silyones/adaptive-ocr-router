@@ -21,6 +21,7 @@ from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
 
 DEFAULT_MODEL = ROOT / "router" / "router_model_custom_weighted.joblib"
+DEFAULT_SIMILARITY_THRESHOLD = 0.6
 ENGINE_NAMES = ["tesseract", "paddle", "trocr"]
 ENGINE_RUNNERS = {
     "tesseract": run_tesseract,
@@ -103,11 +104,14 @@ def run_engines(image_path: str | Path, engines: list[str]) -> list[dict[str, An
     return results
 
 
-def fuse_outputs(engine_outputs: list[dict[str, Any]]) -> str:
+def fuse_outputs(
+    engine_outputs: list[dict[str, Any]],
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+) -> tuple[str, dict[str, Any]]:
     if not engine_outputs:
-        return ""
+        return "", {"mode": "empty"}
     if len(engine_outputs) == 1:
-        return engine_outputs[0]["text"]
+        return engine_outputs[0]["text"], {"mode": "single"}
     if len(engine_outputs) == 2:
         a, b = engine_outputs
         pairs = align_outputs(
@@ -116,16 +120,26 @@ def fuse_outputs(engine_outputs: list[dict[str, Any]]) -> str:
             b["text"],
             b.get("confidence"),
         )
-        return fuse_by_confidence(pairs)
+        return fuse_by_confidence(
+            pairs,
+            similarity_threshold=similarity_threshold,
+            text_a=a["text"],
+            conf_a=a.get("confidence"),
+            text_b=b["text"],
+            conf_b=b.get("confidence"),
+        )
     from fusion.voting import majority_vote
 
-    return majority_vote(engine_outputs)
+    return majority_vote(engine_outputs, similarity_threshold=similarity_threshold), {
+        "mode": "majority_vote"
+    }
 
 
 def route_image(
     image_path: str | Path,
     model_path: Path | str = DEFAULT_MODEL,
     closeness_threshold: float = 0.05,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Full inference: features → CER predict → top-1/2 engines → optional fuse."""
@@ -137,7 +151,10 @@ def route_image(
     predicted_cer = predict_cers(path, bundle)
     chosen = select_engines(predicted_cer, closeness_threshold=closeness_threshold)
     engine_outputs = run_engines(path, chosen)
-    text = fuse_outputs(engine_outputs)
+    text, fuse_info = fuse_outputs(
+        engine_outputs,
+        similarity_threshold=similarity_threshold,
+    )
 
     return {
         "image_path": str(path),
@@ -145,6 +162,7 @@ def route_image(
         "chosen_engines": chosen,
         "engine_outputs": engine_outputs,
         "fused": len(chosen) > 1,
+        "fuse_info": fuse_info,
         "text": text,
     }
 
@@ -153,17 +171,42 @@ def _print_result(result: dict[str, Any]) -> None:
     name = Path(result["image_path"]).name
     chosen = result["chosen_engines"]
     cer = result["predicted_cer"]
-    cer_str = ", ".join(f"{k}={v:.4f}" for k, v in sorted(cer.items(), key=lambda kv: kv[1]))
+    ordered = sorted(cer.items(), key=lambda kv: kv[1])
+    cer_str = ", ".join(f"{k}={v:.4f}" for k, v in ordered)
     mode = "fuse" if result["fused"] else "single"
     print(f"\n=== {name} ===")
     print(f"  predicted CER: {cer_str}")
+    if len(ordered) >= 2:
+        gap = ordered[1][1] - ordered[0][1]
+        print(f"  predicted top-2 gap: {gap:.4f}")
     print(f"  chosen ({mode}): {', '.join(chosen)}")
     for eo in result["engine_outputs"]:
         conf = eo.get("confidence")
         conf_s = f"{conf:.1f}" if isinstance(conf, (int, float)) else str(conf)
-        preview = (eo["text"][:80] + "…") if len(eo["text"]) > 80 else eo["text"]
-        print(f"  [{eo['engine']}] conf={conf_s}  text={preview!r}")
-    print(f"  final: {result['text']!r}")
+        print(f"  [{eo['engine']}] conf={conf_s}")
+        print(f"    BEFORE: {eo['text']!r}")
+    if result["fused"]:
+        info = result.get("fuse_info") or {}
+        sim = info.get("similarity")
+        fmode = info.get("mode")
+        thr = info.get("similarity_threshold")
+        if sim is not None and thr is not None:
+            print(f"  similarity={sim:.3f}  threshold={thr}  fuse_mode={fmode}")
+        else:
+            print(f"  fuse_mode={fmode}")
+        print(f"  AFTER  : {result['text']!r}")
+        texts = [eo["text"] for eo in result["engine_outputs"]]
+        fused = result["text"]
+        if fmode == "confidence_fallback":
+            print("  note: low similarity -> returned full higher-confidence engine text")
+        elif fused in texts:
+            print("  note: fused text identical to one engine (agreement / one side won all)")
+        elif not fused:
+            print("  note: fused text empty")
+        else:
+            print("  note: fused text differs from both engines (token-level mix)")
+    else:
+        print(f"  final: {result['text']!r}")
 
 
 def main() -> None:
@@ -189,12 +232,22 @@ def main() -> None:
         default=0.05,
         help="Run top-2 when |CER_2 - CER_1| <= this (default: 0.05).",
     )
+    parser.add_argument(
+        "--similarity-threshold",
+        type=float,
+        default=DEFAULT_SIMILARITY_THRESHOLD,
+        help=(
+            "Min SequenceMatcher ratio to allow token-level fusion; below this, "
+            f"return the higher-confidence engine's full text (default: {DEFAULT_SIMILARITY_THRESHOLD})."
+        ),
+    )
     args = parser.parse_args()
 
     images = args.image if args.image else DEMO_IMAGES
     payload = load_router(args.model)
     print(f"Loaded router: {args.model}")
     print(f"closeness_threshold={args.closeness_threshold}")
+    print(f"similarity_threshold={args.similarity_threshold}")
 
     for img in images:
         if not Path(img).is_file():
@@ -204,6 +257,7 @@ def main() -> None:
             img,
             model_path=args.model,
             closeness_threshold=args.closeness_threshold,
+            similarity_threshold=args.similarity_threshold,
             payload=payload,
         )
         _print_result(result)

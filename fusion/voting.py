@@ -93,7 +93,10 @@ def _vote_column(column: list[Cell]) -> str | None:
     return max(candidates, key=lambda t: best_conf[t])
 
 
-def majority_vote(outputs: list[dict[str, Any]]) -> str:
+def majority_vote(
+    outputs: list[dict[str, Any]],
+    similarity_threshold: float | None = None,
+) -> str:
     """Align 3+ engine outputs and pick the majority token per position.
 
     Each item must be ``{"text": str, "confidence": float | None}``.
@@ -106,7 +109,11 @@ def majority_vote(outputs: list[dict[str, Any]]) -> str:
         return str(outputs[0].get("text") or "").strip()
     if len(outputs) == 2:
         # Fall back to confidence fusion for the pairwise case.
-        from fusion.confidence import align_outputs, fuse_by_confidence
+        from fusion.confidence import (
+            DEFAULT_SIMILARITY_THRESHOLD,
+            align_outputs,
+            fuse_by_confidence,
+        )
 
         a, b = outputs[0], outputs[1]
         pairs = align_outputs(
@@ -115,7 +122,17 @@ def majority_vote(outputs: list[dict[str, Any]]) -> str:
             str(b.get("text") or ""),
             b.get("confidence"),
         )
-        return fuse_by_confidence(pairs)
+        text, _info = fuse_by_confidence(
+            pairs,
+            similarity_threshold=similarity_threshold
+            if similarity_threshold is not None
+            else DEFAULT_SIMILARITY_THRESHOLD,
+            text_a=str(a.get("text") or ""),
+            conf_a=a.get("confidence"),
+            text_b=str(b.get("text") or ""),
+            conf_b=b.get("confidence"),
+        )
+        return text
 
     token_lists = [_tokenize(str(o.get("text") or "")) for o in outputs]
     confs = [_as_conf(o.get("confidence")) for o in outputs]

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import difflib
-from typing import Sequence
+from typing import Any, Sequence
 
 # (token_a|None, conf_a|None, token_b|None, conf_b|None)
 AlignedPair = tuple[str | None, float | None, str | None, float | None]
+
+DEFAULT_SIMILARITY_THRESHOLD = 0.6
 
 
 def _tokenize(text: str) -> list[str]:
@@ -18,6 +20,22 @@ def _as_conf(confidence: float | None) -> float:
     if confidence is None:
         return 0.0
     return float(confidence)
+
+
+def text_similarity(text_a: str, text_b: str) -> float:
+    """Token-level ``SequenceMatcher`` ratio (0 = unrelated, 1 = identical).
+
+    Uses whitespace tokens so structurally dissimilar OCR strings (different
+    word counts / barely overlapping vocabulary) score low even when they
+    share many characters — the char-level ratio falsely scored
+    ``Pacmillan al theguers`` vs ``Macmillan at the game .`` at ~0.73.
+    """
+    return difflib.SequenceMatcher(
+        None,
+        _tokenize(text_a or ""),
+        _tokenize(text_b or ""),
+        autojunk=False,
+    ).ratio()
 
 
 def align_outputs(
@@ -67,8 +85,28 @@ def align_outputs(
     return pairs
 
 
-def fuse_by_confidence(aligned_pairs: Sequence[AlignedPair]) -> str:
-    """Fuse aligned pairs: keep agreements; on disagreement take higher confidence."""
+def _sides_from_pairs(
+    aligned_pairs: Sequence[AlignedPair],
+) -> tuple[str, float | None, str, float | None]:
+    """Rebuild full texts + document confidences from aligned pairs."""
+    toks_a: list[str] = []
+    toks_b: list[str] = []
+    conf_a: float | None = None
+    conf_b: float | None = None
+    for tok_a, ca, tok_b, cb in aligned_pairs:
+        if tok_a is not None:
+            toks_a.append(tok_a)
+            if conf_a is None and ca is not None:
+                conf_a = float(ca)
+        if tok_b is not None:
+            toks_b.append(tok_b)
+            if conf_b is None and cb is not None:
+                conf_b = float(cb)
+    return " ".join(toks_a), conf_a, " ".join(toks_b), conf_b
+
+
+def _token_level_fuse(aligned_pairs: Sequence[AlignedPair]) -> str:
+    """Keep agreements; on disagreement take the higher-confidence token."""
     out: list[str] = []
     for tok_a, conf_a, tok_b, conf_b in aligned_pairs:
         if tok_a is None and tok_b is None:
@@ -88,7 +126,72 @@ def fuse_by_confidence(aligned_pairs: Sequence[AlignedPair]) -> str:
     return " ".join(out)
 
 
+def fuse_by_confidence(
+    aligned_pairs: Sequence[AlignedPair],
+    *,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    text_a: str | None = None,
+    conf_a: float | None = None,
+    text_b: str | None = None,
+    conf_b: float | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fuse aligned pairs, with a similarity guard against incoherent blends.
+
+    1. Compute token-level ``SequenceMatcher.ratio`` on the two full strings.
+    2. If similarity >= ``similarity_threshold``, do token-level fusion.
+    3. If similarity is below the threshold, skip blending and return the full
+       text from the higher-confidence engine (document-level takeover).
+
+    Prefer passing the original ``text_*`` / ``conf_*`` so fallback returns the
+    engine string unchanged (not a whitespace-rejoined reconstruction).
+
+    Returns ``(text, info)`` where ``info`` has ``similarity``, ``mode``
+    (``token_fuse`` | ``confidence_fallback``), and ``winner`` (``a`` | ``b`` | ``mixed``).
+    """
+    side_a, side_ca, side_b, side_cb = _sides_from_pairs(aligned_pairs)
+    if text_a is None:
+        text_a = side_a
+    if text_b is None:
+        text_b = side_b
+    if conf_a is None:
+        conf_a = side_ca
+    if conf_b is None:
+        conf_b = side_cb
+
+    sim = text_similarity(text_a, text_b)
+    ca = _as_conf(conf_a)
+    cb = _as_conf(conf_b)
+
+    if sim < similarity_threshold:
+        if ca >= cb:
+            text, winner = text_a, "a"
+        else:
+            text, winner = text_b, "b"
+        info = {
+            "similarity": sim,
+            "similarity_threshold": similarity_threshold,
+            "mode": "confidence_fallback",
+            "winner": winner,
+        }
+        return text, info
+
+    text = _token_level_fuse(aligned_pairs)
+    info = {
+        "similarity": sim,
+        "similarity_threshold": similarity_threshold,
+        "mode": "token_fuse",
+        "winner": "mixed" if text not in (text_a, text_b) else ("a" if text == text_a else "b"),
+    }
+    return text, info
+
+
 if __name__ == "__main__":
+    # Similar strings → token fuse
     pairs = align_outputs("the quick brown fox", 80.0, "the quiet brown box", 60.0)
-    print("aligned:", pairs)
-    print("fused:", fuse_by_confidence(pairs))
+    text, info = fuse_by_confidence(pairs)
+    print("similar:", text, info)
+
+    # Dissimilar strings → confidence fallback (higher conf = 80 side)
+    pairs2 = align_outputs("Pacmillan al theguers", 84.1, "Macmillan at the game .", 76.9)
+    text2, info2 = fuse_by_confidence(pairs2)
+    print("dissimilar:", text2, info2)
