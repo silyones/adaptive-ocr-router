@@ -61,6 +61,9 @@ router/router_training_data_custom.csv.paths
 router/build_errors.log
 router/build_errors_custom.log
 router/router_model.joblib
+router/router_model_iam.joblib
+router/router_model_custom.joblib
+router/router_model_combined.joblib
 
 # Local CUDA wheel downloads
 .wheels/
