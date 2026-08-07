@@ -95,8 +95,75 @@ def _print_model_report(name: str, y_true: np.ndarray, y_pred: np.ndarray) -> fl
     return acc
 
 
-def _default_model_path(data_mode: str) -> Path:
-    return DEFAULT_MODEL_DIR / f"router_model_{data_mode}.joblib"
+def _default_model_path(data_mode: str, sample_weight: bool = False) -> Path:
+    suffix = "_weighted" if sample_weight else ""
+    return DEFAULT_MODEL_DIR / f"router_model_{data_mode}{suffix}.joblib"
+
+
+def _minority_sample_weights(y: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Weight non-TrOCR-win rows by 1/minority_fraction; TrOCR-win rows weight=1."""
+    true_best = np.argmin(y, axis=1)
+    is_minority = true_best != 2
+    n = len(y)
+    n_min = int(is_minority.sum())
+    if n_min == 0:
+        return np.ones(n, dtype=float), 0.0, 1.0
+    frac = n_min / n
+    minority_weight = 1.0 / frac
+    weights = np.ones(n, dtype=float)
+    weights[is_minority] = minority_weight
+    return weights, frac, minority_weight
+
+
+def _print_minority_diagnosis(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """Same core metrics as diagnose_minority_cases.py (no degradation labels)."""
+    true_best = np.argmin(y_true, axis=1)
+    pred_best = np.argmin(y_pred, axis=1)
+    minority_mask = true_best != 2
+    n_test = len(y_true)
+    n_min = int(minority_mask.sum())
+
+    print("\n=== Minority-case diagnosis (true best != trocr) ===")
+    print(f"test rows: {n_test}")
+    print(
+        f"minority rows: {n_min} "
+        f"({(n_min / n_test * 100) if n_test else 0:.2f}% of test)"
+    )
+    if n_min == 0:
+        print("No minority rows — skip.")
+        return {"n_minority": 0.0, "real_acc": float("nan"), "trivial_acc": 0.0}
+
+    true_m = true_best[minority_mask]
+    pred_m = pred_best[minority_mask]
+    real_acc = float(np.mean(true_m == pred_m))
+    trivial_acc = 0.0  # by construction Trocr is never true winner
+
+    print(f"  real router ranking accuracy:  {real_acc * 100:.2f}%")
+    print(f"  trivial always-TrOCR:          {trivial_acc * 100:.2f}%  (expect 0%)")
+    print(f"  real vs trivial:               {(real_acc - trivial_acc) * 100:+.2f} pp")
+    print("  (unweighted baseline from prior run: 23.26%)")
+
+    print("\n  True best engine (minority):")
+    for i, name in enumerate(ENGINE_NAMES):
+        print(f"    true {name:10s}: {int((true_m == i).sum())}")
+    print("\n  Real router predictions (minority):")
+    for i, name in enumerate(ENGINE_NAMES):
+        print(f"    predicted {name:10s}: {int((pred_m == i).sum())}")
+
+    print("\n  True winner -> predicted (counts):")
+    for ti, tname in enumerate(ENGINE_NAMES):
+        if ti == 2:
+            continue
+        for pi, pname in enumerate(ENGINE_NAMES):
+            c = int(((true_m == ti) & (pred_m == pi)).sum())
+            if c:
+                print(f"    true={tname:10s} -> pred={pname:10s}: {c}")
+
+    return {
+        "n_minority": float(n_min),
+        "real_acc": real_acc,
+        "trivial_acc": trivial_acc,
+    }
 
 
 def load_clean_dataframe(csv_path: Path, min_rows: int, source: str | None = None) -> pd.DataFrame:
@@ -190,10 +257,11 @@ def train_router(
     random_state: int = 42,
     n_estimators: int = 200,
     min_rows: int = MIN_ROWS_DEFAULT,
+    sample_weight: bool = False,
 ) -> Path:
     data_mode = data_mode.lower().strip()
     if model_path is None:
-        model_path = _default_model_path(data_mode)
+        model_path = _default_model_path(data_mode, sample_weight=sample_weight)
 
     df = load_training_data(data_mode, min_rows)
     sources_all = df["source"].astype(str).to_numpy()
@@ -201,7 +269,7 @@ def train_router(
     y = df[TARGET_COLS].to_numpy(dtype=float)
 
     full_trocr_win = _trocr_win_rate(y)
-    print(f"\nData mode: {data_mode}")
+    print(f"\nData mode: {data_mode} | sample_weight={sample_weight}")
     print(f"Full dataset TrOCR-win rate (argmin CER): {full_trocr_win * 100:.2f}%")
     for label in ("iam", "custom"):
         mask = sources_all == label
@@ -236,14 +304,29 @@ def train_router(
                 f"{_trocr_win_rate(y_test[mask]) * 100:.2f}% (n={mask.sum()})"
             )
 
+    train_weights: np.ndarray | None = None
+    if sample_weight:
+        train_weights, frac, mw = _minority_sample_weights(y_train)
+        n_min = int((np.argmin(y_train, axis=1) != 2).sum())
+        print(
+            f"\nSample weights (train): minority_frac={frac * 100:.2f}% "
+            f"(n={n_min}/{len(y_train)}) | minority_weight={mw:.2f} | "
+            f"majority_weight=1.0 | mean_weight={float(train_weights.mean()):.3f}"
+        )
+
     # --- Real router ---
     real = MultiOutputRegressor(
         RandomForestRegressor(n_estimators=n_estimators, random_state=random_state, n_jobs=-1)
     )
-    real.fit(X_train, y_train)
+    # MultiOutputRegressor.fit forwards sample_weight to each RandomForestRegressor.
+    if train_weights is not None:
+        real.fit(X_train, y_train, sample_weight=train_weights)
+    else:
+        real.fit(X_train, y_train)
     real_pred = real.predict(X_test)
     real_acc = _print_model_report("RandomForest (real router)", y_test, real_pred)
     real_by_src = _print_source_breakdown("RandomForest (real)", y_test, real_pred, src_test)
+    minority_metrics = _print_minority_diagnosis(y_test, real_pred)
 
     # --- Dummy mean baseline ---
     dummy = MultiOutputRegressor(DummyRegressor(strategy="mean"))
@@ -294,6 +377,17 @@ def train_router(
             f"vs dummy {(r - d) * 100:+.2f} pp"
         )
 
+    print("\n=== Weighting tradeoff check ===")
+    print(
+        f"  overall ranking accuracy: {real_acc * 100:.2f}% "
+        f"(unweighted custom baseline was 94.17%)"
+    )
+    if np.isfinite(minority_metrics["real_acc"]):
+        print(
+            f"  minority ranking accuracy: {minority_metrics['real_acc'] * 100:.2f}% "
+            f"(unweighted baseline was 23.26%)"
+        )
+
     model_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model": real,
@@ -301,6 +395,7 @@ def train_router(
         "target_cols": TARGET_COLS,
         "engine_names": ENGINE_NAMES,
         "data_mode": data_mode,
+        "sample_weight": sample_weight,
         "metrics": {
             "ranking_accuracy": real_acc,
             "dummy_ranking_accuracy": dummy_acc,
@@ -310,6 +405,7 @@ def train_router(
             "trivial_ranking_by_source": trivial_by_src,
             "test_trocr_win_rate": test_trocr_win,
             "full_trocr_win_rate": full_trocr_win,
+            "minority": minority_metrics,
         },
     }
     joblib.dump(payload, model_path)
@@ -336,7 +432,7 @@ def main() -> None:
         "--output",
         type=Path,
         default=None,
-        help="joblib output path (default: router/router_model_<data>.joblib).",
+        help="joblib output path (default: router/router_model_<data>[_weighted].joblib).",
     )
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--random-state", type=int, default=42)
@@ -346,6 +442,14 @@ def main() -> None:
         type=int,
         default=MIN_ROWS_DEFAULT,
         help=f"Abort if clean rows < N (default: {MIN_ROWS_DEFAULT})",
+    )
+    parser.add_argument(
+        "--sample-weight",
+        action="store_true",
+        help=(
+            "Upweight train rows where true best engine is not TrOCR "
+            "(weight = 1 / minority_fraction); saves *_weighted.joblib."
+        ),
     )
     args = parser.parse_args()
 
@@ -362,6 +466,7 @@ def main() -> None:
         random_state=args.random_state,
         n_estimators=args.n_estimators,
         min_rows=args.min_rows,
+        sample_weight=args.sample_weight,
     )
 
 
