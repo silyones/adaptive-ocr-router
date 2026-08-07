@@ -85,6 +85,27 @@ def _paths_sidecar(output_path: Path) -> Path:
     return output_path.with_suffix(output_path.suffix + ".paths")
 
 
+def _clear_output_store(output_path: Path) -> None:
+    """Delete training CSV and known sidecar/checkpoint files for a fresh build."""
+    sidecar = _paths_sidecar(output_path)
+    candidates = [
+        output_path,
+        sidecar,
+        output_path.with_suffix(output_path.suffix + ".checkpoint"),
+        output_path.with_name(output_path.name + ".checkpoint"),
+        output_path.with_suffix(".checkpoint"),
+    ]
+    removed: list[str] = []
+    for path in candidates:
+        if path.exists():
+            path.unlink()
+            removed.append(path.name)
+    if removed:
+        print(f"[force] cleared output artifacts: {', '.join(removed)}")
+    else:
+        print(f"[force] no existing output at {output_path.name} to clear")
+
+
 def _resolve_image_path(relative_path: str, dataset_dir: Path) -> Path:
     path = dataset_dir / relative_path
     if not path.exists():
@@ -295,6 +316,7 @@ def build_router_dataset(
     output_path: Path | None = None,
     checkpoint_every: int = 50,
     resume: bool = False,
+    force: bool = False,
     engines: list[str] | None = None,
     error_log: Path | None = None,
     max_images_per_run: int = 300,
@@ -313,6 +335,9 @@ def build_router_dataset(
     engines = list(engines) if engines else list(DEFAULT_ENGINES)
     if max_images_per_run < 1:
         raise ValueError("--max-images-per-run must be >= 1")
+    if force and resume:
+        print("[warn] --force and --resume both set; --force wins (starting fresh)")
+        resume = False
 
     if not ground_truth_csv.exists():
         raise FileNotFoundError(
@@ -325,20 +350,16 @@ def build_router_dataset(
 
     print(f"Dataset={dataset} | gt={ground_truth_csv} | output={output_path}")
 
-    if resume:
+    if force or not resume:
+        _clear_output_store(output_path)
+        records, order = {}, []
+        print(f"Fresh run with engines={engines}")
+    else:
         records, order = _load_store(output_path)
         print(
             f"Resume: loaded {len(order)} existing rows from {output_path.name} "
             f"(per-engine backfill enabled)"
         )
-    else:
-        if output_path.exists():
-            output_path.unlink()
-        sidecar = _paths_sidecar(output_path)
-        if sidecar.exists():
-            sidecar.unlink()
-        records, order = {}, []
-        print(f"Fresh run with engines={engines}")
 
     # Build worklist: new rows or rows with missing requested engine CERs.
     work: list[tuple[str, str, list[str], bool]] = []
@@ -486,6 +507,14 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Delete this dataset's output CSV/sidecar before starting "
+            "(use after regenerating source images so --resume cannot keep stale rows)."
+        ),
+    )
+    parser.add_argument(
         "--engines",
         type=str,
         default="tesseract,paddle,trocr",
@@ -513,6 +542,7 @@ def main() -> None:
         output_path=args.output,
         checkpoint_every=args.checkpoint_every,
         resume=args.resume,
+        force=args.force,
         engines=_parse_engines(args.engines),
         error_log=args.error_log,
         max_images_per_run=args.max_images_per_run,
