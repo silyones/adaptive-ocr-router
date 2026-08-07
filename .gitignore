@@ -64,6 +64,8 @@ router/router_model.joblib
 router/router_model_iam.joblib
 router/router_model_custom.joblib
 router/router_model_combined.joblib
+router/router_model_custom_weighted.joblib
+router/router_model_*_weighted.joblib
 
 # Local CUDA wheel downloads
 .wheels/
