@@ -34,9 +34,26 @@ from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
 
 IAM_DIR = ROOT / "datasets" / "IAM"
-GROUND_TRUTH_CSV = IAM_DIR / "ground_truth.csv"
-DEFAULT_OUTPUT = ROOT / "router" / "router_training_data.csv"
-DEFAULT_ERROR_LOG = ROOT / "router" / "build_errors.log"
+CUSTOM_DIR = ROOT / "datasets" / "custom"
+DATASETS = {
+    "iam": {
+        "dir": IAM_DIR,
+        "gt": IAM_DIR / "ground_truth.csv",
+        "default_output": ROOT / "router" / "router_training_data.csv",
+        "default_error_log": ROOT / "router" / "build_errors.log",
+        "setup_hint": "uv run python datasets/IAM/load_iam.py",
+    },
+    "custom": {
+        "dir": CUSTOM_DIR,
+        "gt": CUSTOM_DIR / "ground_truth.csv",
+        "default_output": ROOT / "router" / "router_training_data_custom.csv",
+        "default_error_log": ROOT / "router" / "build_errors_custom.log",
+        "setup_hint": "uv run python datasets/custom/augment_iam.py --source-limit 300",
+    },
+}
+DEFAULT_DATASET = "iam"
+DEFAULT_OUTPUT = DATASETS[DEFAULT_DATASET]["default_output"]
+DEFAULT_ERROR_LOG = DATASETS[DEFAULT_DATASET]["default_error_log"]
 
 # Exit code that tells run_until_done.py to relaunch a fresh process.
 RESTART_EXIT_CODE = 42
@@ -68,11 +85,39 @@ def _paths_sidecar(output_path: Path) -> Path:
     return output_path.with_suffix(output_path.suffix + ".paths")
 
 
-def _resolve_image_path(relative_path: str) -> Path:
-    path = IAM_DIR / relative_path
+def _clear_output_store(output_path: Path) -> None:
+    """Delete training CSV and known sidecar/checkpoint files for a fresh build."""
+    sidecar = _paths_sidecar(output_path)
+    candidates = [
+        output_path,
+        sidecar,
+        output_path.with_suffix(output_path.suffix + ".checkpoint"),
+        output_path.with_name(output_path.name + ".checkpoint"),
+        output_path.with_suffix(".checkpoint"),
+    ]
+    removed: list[str] = []
+    for path in candidates:
+        if path.exists():
+            path.unlink()
+            removed.append(path.name)
+    if removed:
+        print(f"[force] cleared output artifacts: {', '.join(removed)}")
+    else:
+        print(f"[force] no existing output at {output_path.name} to clear")
+
+
+def _resolve_image_path(relative_path: str, dataset_dir: Path) -> Path:
+    path = dataset_dir / relative_path
     if not path.exists():
         raise FileNotFoundError(path)
     return path
+
+
+def _parse_dataset(raw: str) -> str:
+    name = raw.strip().lower()
+    if name not in DATASETS:
+        raise ValueError(f"--dataset must be one of {sorted(DATASETS)}, got {raw!r}")
+    return name
 
 
 def _parse_engines(raw: str) -> list[str]:
@@ -268,41 +313,53 @@ def _print_summary(output_path: Path, engines: list[str]) -> None:
 def build_router_dataset(
     *,
     limit: int | None = None,
-    output_path: Path = DEFAULT_OUTPUT,
+    output_path: Path | None = None,
     checkpoint_every: int = 50,
     resume: bool = False,
+    force: bool = False,
     engines: list[str] | None = None,
-    error_log: Path = DEFAULT_ERROR_LOG,
+    error_log: Path | None = None,
     max_images_per_run: int = 300,
+    dataset: str = DEFAULT_DATASET,
 ) -> int:
     """Build/update the training CSV. Returns 0 when done, or RESTART_EXIT_CODE."""
+    dataset = _parse_dataset(dataset)
+    ds = DATASETS[dataset]
+    dataset_dir: Path = ds["dir"]
+    ground_truth_csv: Path = ds["gt"]
+    if output_path is None:
+        output_path = ds["default_output"]
+    if error_log is None:
+        error_log = ds["default_error_log"]
+
     engines = list(engines) if engines else list(DEFAULT_ENGINES)
     if max_images_per_run < 1:
         raise ValueError("--max-images-per-run must be >= 1")
+    if force and resume:
+        print("[warn] --force and --resume both set; --force wins (starting fresh)")
+        resume = False
 
-    if not GROUND_TRUTH_CSV.exists():
+    if not ground_truth_csv.exists():
         raise FileNotFoundError(
-            f"Missing {GROUND_TRUTH_CSV}. Run: uv run python datasets/IAM/load_iam.py"
+            f"Missing {ground_truth_csv}. Run: {ds['setup_hint']}"
         )
 
-    gt = pd.read_csv(GROUND_TRUTH_CSV)
+    gt = pd.read_csv(ground_truth_csv)
     if limit is not None:
         gt = gt.head(limit)
 
-    if resume:
+    print(f"Dataset={dataset} | gt={ground_truth_csv} | output={output_path}")
+
+    if force or not resume:
+        _clear_output_store(output_path)
+        records, order = {}, []
+        print(f"Fresh run with engines={engines}")
+    else:
         records, order = _load_store(output_path)
         print(
             f"Resume: loaded {len(order)} existing rows from {output_path.name} "
             f"(per-engine backfill enabled)"
         )
-    else:
-        if output_path.exists():
-            output_path.unlink()
-        sidecar = _paths_sidecar(output_path)
-        if sidecar.exists():
-            sidecar.unlink()
-        records, order = {}, []
-        print(f"Fresh run with engines={engines}")
 
     # Build worklist: new rows or rows with missing requested engine CERs.
     work: list[tuple[str, str, list[str], bool]] = []
@@ -341,7 +398,7 @@ def build_router_dataset(
     ):
         features = None
         try:
-            image_path = _resolve_image_path(image_rel)
+            image_path = _resolve_image_path(image_rel, dataset_dir)
 
             if is_new:
                 record = _empty_record()
@@ -417,6 +474,13 @@ def main() -> None:
         description="Build router training data (features + CER labels)."
     )
     parser.add_argument(
+        "--dataset",
+        type=str,
+        default=DEFAULT_DATASET,
+        choices=sorted(DATASETS),
+        help='Which ground-truth set to use: "iam" or "custom" (default: iam).',
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=None,
@@ -425,8 +489,8 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=DEFAULT_OUTPUT,
-        help=f"Output CSV path (default: {DEFAULT_OUTPUT})",
+        default=None,
+        help="Output CSV path (default depends on --dataset).",
     )
     parser.add_argument(
         "--checkpoint-every",
@@ -443,6 +507,14 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Delete this dataset's output CSV/sidecar before starting "
+            "(use after regenerating source images so --resume cannot keep stale rows)."
+        ),
+    )
+    parser.add_argument(
         "--engines",
         type=str,
         default="tesseract,paddle,trocr",
@@ -451,8 +523,8 @@ def main() -> None:
     parser.add_argument(
         "--error-log",
         type=Path,
-        default=DEFAULT_ERROR_LOG,
-        help=f"Failure log path (default: {DEFAULT_ERROR_LOG})",
+        default=None,
+        help="Failure log path (default depends on --dataset).",
     )
     parser.add_argument(
         "--max-images-per-run",
@@ -470,9 +542,11 @@ def main() -> None:
         output_path=args.output,
         checkpoint_every=args.checkpoint_every,
         resume=args.resume,
+        force=args.force,
         engines=_parse_engines(args.engines),
         error_log=args.error_log,
         max_images_per_run=args.max_images_per_run,
+        dataset=args.dataset,
     )
     raise SystemExit(code)
 
