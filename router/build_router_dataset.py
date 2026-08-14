@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from evaluation.cer import calculate_cer  # noqa: E402
-from features.image_features import extract_features  # noqa: E402
+from features.image_features import FEATURE_KEYS, extract_features  # noqa: E402
 from models.paddle import run_paddle  # noqa: E402
 from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
@@ -58,14 +58,6 @@ DEFAULT_ERROR_LOG = DATASETS[DEFAULT_DATASET]["default_error_log"]
 # Exit code that tells run_until_done.py to relaunch a fresh process.
 RESTART_EXIT_CODE = 42
 
-FEATURE_KEYS = (
-    "blur",
-    "contrast",
-    "noise",
-    "skew",
-    "stroke_density",
-    "illumination",
-)
 CER_COLUMNS = {
     "tesseract": "CER_tesseract",
     "paddle": "CER_paddle",
@@ -273,6 +265,11 @@ def _missing_engines(record: dict, engines: list[str]) -> list[str]:
     return missing
 
 
+def _missing_features(record: dict) -> list[str]:
+    """Feature columns that are absent or NaN (e.g. after adding new FEATURE_KEYS)."""
+    return [key for key in FEATURE_KEYS if _is_missing(record.get(key))]
+
+
 def _print_summary(output_path: Path, engines: list[str]) -> None:
     if not output_path.exists():
         print("No output CSV to summarize.")
@@ -321,6 +318,7 @@ def build_router_dataset(
     error_log: Path | None = None,
     max_images_per_run: int = 300,
     dataset: str = DEFAULT_DATASET,
+    features_only: bool = False,
 ) -> int:
     """Build/update the training CSV. Returns 0 when done, or RESTART_EXIT_CODE."""
     dataset = _parse_dataset(dataset)
@@ -333,6 +331,8 @@ def build_router_dataset(
         error_log = ds["default_error_log"]
 
     engines = list(engines) if engines else list(DEFAULT_ENGINES)
+    if features_only:
+        engines = []  # never run OCR in features-only backfill
     if max_images_per_run < 1:
         raise ValueError("--max-images-per-run must be >= 1")
     if force and resume:
@@ -349,8 +349,15 @@ def build_router_dataset(
         gt = gt.head(limit)
 
     print(f"Dataset={dataset} | gt={ground_truth_csv} | output={output_path}")
+    if features_only:
+        print("Mode: --features-only (fill missing feature columns; skip OCR)")
 
     if force or not resume:
+        if features_only:
+            raise SystemExit(
+                "--features-only requires --resume against an existing CSV "
+                "(it only backfills features, never starts a fresh OCR build)."
+            )
         _clear_output_store(output_path)
         records, order = {}, []
         print(f"Fresh run with engines={engines}")
@@ -358,21 +365,27 @@ def build_router_dataset(
         records, order = _load_store(output_path)
         print(
             f"Resume: loaded {len(order)} existing rows from {output_path.name} "
-            f"(per-engine backfill enabled)"
+            f"(per-engine + missing-feature backfill enabled)"
         )
 
-    # Build worklist: new rows or rows with missing requested engine CERs.
-    work: list[tuple[str, str, list[str], bool]] = []
+    # Build worklist: new rows, missing engines, and/or missing feature columns.
+    # Tuple: (image_rel, ground_truth, needed_engines, need_features, is_new)
+    work: list[tuple[str, str, list[str], bool, bool]] = []
     skipped = 0
     for _, row in gt.iterrows():
         image_rel = str(row["image_path"])
         ground_truth = str(row["text"])
         if image_rel not in records:
-            work.append((image_rel, ground_truth, list(engines), True))
+            if features_only:
+                # Features-only never creates rows that need OCR labels from scratch.
+                skipped += 1
+                continue
+            work.append((image_rel, ground_truth, list(engines), True, True))
         else:
-            missing = _missing_engines(records[image_rel], engines)
-            if missing:
-                work.append((image_rel, ground_truth, missing, False))
+            need_feats = bool(_missing_features(records[image_rel]))
+            missing = _missing_engines(records[image_rel], engines) if engines else []
+            if need_feats or missing:
+                work.append((image_rel, ground_truth, missing, need_feats, False))
             else:
                 skipped += 1
 
@@ -380,7 +393,7 @@ def build_router_dataset(
         f"Plan: {len(work)} images to process "
         f"({sum(1 for *_, is_new in work if is_new)} new, "
         f"{sum(1 for *_, is_new in work if not is_new)} backfill), "
-        f"{skipped} already complete for {engines} | "
+        f"{skipped} already complete | "
         f"max_images_per_run={max_images_per_run} | RSS={_format_rss()}"
     )
 
@@ -393,7 +406,7 @@ def build_router_dataset(
     t0 = time.perf_counter()
     total = len(work)
 
-    for image_rel, ground_truth, needed_engines, is_new in tqdm(
+    for image_rel, ground_truth, needed_engines, need_features, is_new in tqdm(
         work, total=total, desc="Building router dataset"
     ):
         features = None
@@ -405,11 +418,14 @@ def build_router_dataset(
                 features = extract_features(str(image_path))
                 for key in FEATURE_KEYS:
                     record[key] = float(features[key])
-                # Engines not requested stay NaN on new rows.
                 records[image_rel] = record
                 order.append(image_rel)
             else:
                 record = records[image_rel]
+                if need_features:
+                    features = extract_features(str(image_path))
+                    for key in FEATURE_KEYS:
+                        record[key] = float(features[key])
 
             for name in needed_engines:
                 record[CER_COLUMNS[name]] = _safe_cer(
@@ -535,6 +551,14 @@ def main() -> None:
             f"(default: 300; exit code {RESTART_EXIT_CODE} means relaunch with --resume)."
         ),
     )
+    parser.add_argument(
+        "--features-only",
+        action="store_true",
+        help=(
+            "With --resume: backfill missing feature columns (e.g. newly added layout "
+            "features) without re-running OCR engines."
+        ),
+    )
     args = parser.parse_args()
 
     code = build_router_dataset(
@@ -547,6 +571,7 @@ def main() -> None:
         error_log=args.error_log,
         max_images_per_run=args.max_images_per_run,
         dataset=args.dataset,
+        features_only=args.features_only,
     )
     raise SystemExit(code)
 

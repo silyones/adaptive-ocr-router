@@ -1,0 +1,8 @@
+fig1_engine_cer_clean_vs_degraded.png	Mean CER for Tesseract, Paddle, and TrOCR on clean IAM handwriting lines versus the multi-severity custom degraded set.
+fig2_trocr_cer_vs_severity.png	TrOCR mean CER across original, moderate, and severe settings for each degradation type on the custom IAM-derived set.
+fig3_main_comparison_cer_time.png	Held-out custom test comparison (n=720): mean CER bars for single engines, majority vote, and the weighted regression router, with average inference time overlaid.
+fig4_ranking_acc_weighted_vs_unweighted.png	Custom-test ranking accuracy for the real RandomForest router versus the trivial always-TrOCR baseline, overall and minority-only, under unweighted and sample-weighted training.
+fig5_minority_by_degradation_type.png	Counts of correctly versus incorrectly routed minority (non-TrOCR-win) custom test cases, broken down by degradation type.
+fig6_fusion_eval_by_mode.png	Mean CER for fused output, higher-confidence single engine, and best-actual ceiling, split by confidence_fallback versus token_fuse modes.
+fig7_rf_xgb_feature_minority_acc.png	Four-way comparison of minority-only ranking accuracy for RandomForest versus XGBoost under the original 6-D and expanded 10-D feature sets (sample-weighted custom training).
+fig8_rf_tuning_top8_minority.png	Top-8 RandomForest hyperparameter and minority-weight configurations by minority-only ranking accuracy (baseline 34.88% shown as dashed line).

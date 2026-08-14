@@ -26,7 +26,10 @@ IAM_CSV = ROOT / "router" / "router_training_data.csv"
 CUSTOM_CSV = ROOT / "router" / "router_training_data_custom.csv"
 DEFAULT_MODEL_DIR = ROOT / "router"
 
-FEATURE_COLS = [
+# RF + original 6 features outperformed XGBoost and the 10-feature set on
+# minority-case ranking accuracy (34.88% vs 20.9-27.9%); kept as default.
+# See results/ for the 4-way comparison.
+FEATURE_COLS_OLD = [
     "blur",
     "contrast",
     "noise",
@@ -34,9 +37,21 @@ FEATURE_COLS = [
     "stroke_density",
     "illumination",
 ]
+FEATURE_COLS_NEW = [
+    "text_density",
+    "avg_char_height",
+    "line_spacing_estimate",
+    "aspect_ratio",
+]
+FEATURE_COLS_ALL = FEATURE_COLS_OLD + FEATURE_COLS_NEW
+# Back-compat alias used throughout this module / other scripts.
+FEATURE_COLS = FEATURE_COLS_OLD
+
 TARGET_COLS = ["CER_tesseract", "CER_paddle", "CER_trocr"]
 ENGINE_NAMES = ["tesseract", "paddle", "trocr"]
 DATA_MODES = ("iam", "custom", "combined")
+MODEL_KINDS = ("rf", "xgb")
+FEATURE_SETS = ("old", "new")
 MIN_ROWS_DEFAULT = 30
 
 
@@ -95,9 +110,52 @@ def _print_model_report(name: str, y_true: np.ndarray, y_pred: np.ndarray) -> fl
     return acc
 
 
-def _default_model_path(data_mode: str, sample_weight: bool = False) -> Path:
-    suffix = "_weighted" if sample_weight else ""
-    return DEFAULT_MODEL_DIR / f"router_model_{data_mode}{suffix}.joblib"
+def _default_model_path(
+    data_mode: str,
+    sample_weight: bool = False,
+    model_kind: str = "rf",
+    feature_set: str = "old",
+) -> Path:
+    parts = [f"router_model_{data_mode}"]
+    if model_kind != "rf":
+        parts.append(model_kind)
+    if feature_set == "new":
+        parts.append("feat10")
+    if sample_weight:
+        parts.append("weighted")
+    return DEFAULT_MODEL_DIR / ("_".join(parts) + ".joblib")
+
+
+def _resolve_feature_cols(feature_set: str) -> list[str]:
+    feature_set = feature_set.lower().strip()
+    if feature_set == "old":
+        return list(FEATURE_COLS_OLD)
+    if feature_set == "new":
+        return list(FEATURE_COLS_ALL)
+    raise ValueError(f"feature_set must be one of {FEATURE_SETS}, got {feature_set!r}")
+
+
+def _make_estimator(model_kind: str, n_estimators: int, random_state: int) -> MultiOutputRegressor:
+    model_kind = model_kind.lower().strip()
+    if model_kind == "rf":
+        base = RandomForestRegressor(
+            n_estimators=n_estimators,
+            random_state=random_state,
+            n_jobs=-1,
+        )
+    elif model_kind == "xgb":
+        from xgboost import XGBRegressor
+
+        base = XGBRegressor(
+            n_estimators=n_estimators,
+            random_state=random_state,
+            n_jobs=-1,
+            objective="reg:squarederror",
+            tree_method="hist",
+        )
+    else:
+        raise ValueError(f"model_kind must be one of {MODEL_KINDS}, got {model_kind!r}")
+    return MultiOutputRegressor(base)
 
 
 def _minority_sample_weights(y: np.ndarray) -> tuple[np.ndarray, float, float]:
@@ -258,18 +316,39 @@ def train_router(
     n_estimators: int = 200,
     min_rows: int = MIN_ROWS_DEFAULT,
     sample_weight: bool = False,
-) -> Path:
+    model_kind: str = "rf",
+    feature_set: str = "old",
+    quiet_baselines: bool = False,
+) -> tuple[Path, dict]:
     data_mode = data_mode.lower().strip()
+    model_kind = model_kind.lower().strip()
+    feature_set = feature_set.lower().strip()
+    feature_cols = _resolve_feature_cols(feature_set)
     if model_path is None:
-        model_path = _default_model_path(data_mode, sample_weight=sample_weight)
+        model_path = _default_model_path(
+            data_mode,
+            sample_weight=sample_weight,
+            model_kind=model_kind,
+            feature_set=feature_set,
+        )
 
     df = load_training_data(data_mode, min_rows)
+    missing = [c for c in feature_cols if c not in df.columns]
+    if missing:
+        raise SystemExit(
+            f"ERROR: training CSV missing feature columns {missing}. "
+            f"Backfill with:\n"
+            f"  uv run python router/build_router_dataset.py --dataset custom "
+            f"--resume --features-only --max-images-per-run 20000"
+        )
+
     sources_all = df["source"].astype(str).to_numpy()
-    X = df[FEATURE_COLS].to_numpy(dtype=float)
+    X = df[feature_cols].to_numpy(dtype=float)
     y = df[TARGET_COLS].to_numpy(dtype=float)
 
     full_trocr_win = _trocr_win_rate(y)
-    print(f"\nData mode: {data_mode} | sample_weight={sample_weight}")
+    print(f"\nData mode: {data_mode} | model={model_kind} | features={feature_set} "
+          f"({len(feature_cols)} cols) | sample_weight={sample_weight}")
     print(f"Full dataset TrOCR-win rate (argmin CER): {full_trocr_win * 100:.2f}%")
     for label in ("iam", "custom"):
         mask = sources_all == label
@@ -315,83 +394,66 @@ def train_router(
         )
 
     # --- Real router ---
-    real = MultiOutputRegressor(
-        RandomForestRegressor(n_estimators=n_estimators, random_state=random_state, n_jobs=-1)
-    )
-    # MultiOutputRegressor.fit forwards sample_weight to each RandomForestRegressor.
+    real = _make_estimator(model_kind, n_estimators, random_state)
+    # MultiOutputRegressor.fit forwards sample_weight to each base estimator.
     if train_weights is not None:
         real.fit(X_train, y_train, sample_weight=train_weights)
     else:
         real.fit(X_train, y_train)
     real_pred = real.predict(X_test)
-    real_acc = _print_model_report("RandomForest (real router)", y_test, real_pred)
-    real_by_src = _print_source_breakdown("RandomForest (real)", y_test, real_pred, src_test)
+    real_label = f"{model_kind.upper()} (real router, {feature_set})"
+    real_acc = _print_model_report(real_label, y_test, real_pred)
+    real_by_src = _print_source_breakdown(real_label, y_test, real_pred, src_test)
     minority_metrics = _print_minority_diagnosis(y_test, real_pred)
+    engine_errors = _per_engine_errors(y_test, real_pred)
 
-    # --- Dummy mean baseline ---
-    dummy = MultiOutputRegressor(DummyRegressor(strategy="mean"))
-    dummy.fit(X_train, y_train)
-    dummy_pred = dummy.predict(X_test)
-    dummy_acc = _print_model_report("DummyRegressor(mean)", y_test, dummy_pred)
-    dummy_by_src = _print_source_breakdown("DummyRegressor(mean)", y_test, dummy_pred, src_test)
-
-    # --- Always-TrOCR trivial baseline ---
-    trivial = TrivialAlwaysTrocr()
-    trivial.fit(X_train, y_train)
-    trivial_pred = trivial.predict(X_test)
-    trivial_acc = _print_model_report("Trivial always-TrOCR", y_test, trivial_pred)
-    trivial_by_src = _print_source_breakdown(
-        "Trivial always-TrOCR", y_test, trivial_pred, src_test
-    )
-
-    print("\n=== Ranking accuracy summary (overall + by source) ===")
-    header = f"{'model':<28} {'overall':>10} {'iam':>10} {'custom':>10}"
-    print(header)
-    print("-" * len(header))
-    summaries = [
-        ("RandomForest (real)", real_by_src),
-        ("DummyRegressor(mean)", dummy_by_src),
-        ("Trivial always-TrOCR", trivial_by_src),
-    ]
-    for name, accs in summaries:
-        def fmt(v: float) -> str:
-            return "n/a" if not np.isfinite(v) else f"{v * 100:.2f}%"
-
-        print(
-            f"{name:<28} {fmt(accs['overall']):>10} "
-            f"{fmt(accs.get('iam', float('nan'))):>10} "
-            f"{fmt(accs.get('custom', float('nan'))):>10}"
+    if not quiet_baselines:
+        # --- Dummy mean baseline ---
+        dummy = MultiOutputRegressor(DummyRegressor(strategy="mean"))
+        dummy.fit(X_train, y_train)
+        dummy_pred = dummy.predict(X_test)
+        dummy_acc = _print_model_report("DummyRegressor(mean)", y_test, dummy_pred)
+        dummy_by_src = _print_source_breakdown(
+            "DummyRegressor(mean)", y_test, dummy_pred, src_test
         )
 
-    print("\n=== Real vs baselines (percentage points) ===")
-    for subset in ("overall", "iam", "custom"):
-        r = real_by_src.get(subset, float("nan"))
-        d = dummy_by_src.get(subset, float("nan"))
-        t = trivial_by_src.get(subset, float("nan"))
-        if not np.isfinite(r):
-            print(f"  {subset}: n/a (no rows)")
-            continue
-        print(
-            f"  {subset}: real={r * 100:.2f}% | "
-            f"vs trivial { (r - t) * 100:+.2f} pp | "
-            f"vs dummy {(r - d) * 100:+.2f} pp"
+        # --- Always-TrOCR trivial baseline ---
+        trivial = TrivialAlwaysTrocr()
+        trivial.fit(X_train, y_train)
+        trivial_pred = trivial.predict(X_test)
+        trivial_acc = _print_model_report("Trivial always-TrOCR", y_test, trivial_pred)
+        trivial_by_src = _print_source_breakdown(
+            "Trivial always-TrOCR", y_test, trivial_pred, src_test
         )
 
-    print("\n=== Weighting tradeoff check ===")
-    print(
-        f"  overall ranking accuracy: {real_acc * 100:.2f}% "
-        f"(unweighted custom baseline was 94.17%)"
-    )
-    if np.isfinite(minority_metrics["real_acc"]):
-        print(
-            f"  minority ranking accuracy: {minority_metrics['real_acc'] * 100:.2f}% "
-            f"(unweighted baseline was 23.26%)"
-        )
+        print("\n=== Ranking accuracy summary (overall + by source) ===")
+        header = f"{'model':<28} {'overall':>10} {'iam':>10} {'custom':>10}"
+        print(header)
+        print("-" * len(header))
+        for name, by_src in (
+            (real_label, real_by_src),
+            ("DummyRegressor(mean)", dummy_by_src),
+            ("Trivial always-TrOCR", trivial_by_src),
+        ):
+            def fmt(v: float) -> str:
+                return "n/a" if not np.isfinite(v) else f"{v * 100:.2f}%"
+
+            print(
+                f"{name:<28} {fmt(by_src['overall']):>10} "
+                f"{fmt(by_src['iam']):>10} {fmt(by_src['custom']):>10}"
+            )
+    else:
+        dummy_acc = float("nan")
+        trivial_acc = float("nan")
+        dummy_by_src = {}
+        trivial_by_src = {}
 
     model_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model": real,
-        "feature_cols": FEATURE_COLS,
+        "feature_cols": feature_cols,
+        "feature_set": feature_set,
+        "model_kind": model_kind,
         "target_cols": TARGET_COLS,
         "engine_names": ENGINE_NAMES,
         "data_mode": data_mode,
@@ -406,11 +468,122 @@ def train_router(
             "test_trocr_win_rate": test_trocr_win,
             "full_trocr_win_rate": full_trocr_win,
             "minority": minority_metrics,
+            "per_engine": engine_errors,
         },
     }
     joblib.dump(payload, model_path)
     print(f"\nSaved real router to {model_path}")
-    return model_path
+    return model_path, payload
+
+
+def compare_model_feature_combos(
+    *,
+    data_mode: str = "custom",
+    test_size: float = 0.2,
+    random_state: int = 42,
+    n_estimators: int = 200,
+    min_rows: int = MIN_ROWS_DEFAULT,
+    sample_weight: bool = True,
+    best_path: Path | None = None,
+) -> Path:
+    """Train rf/xgb × old/new features; save best minority ranking model."""
+    if best_path is None:
+        best_path = DEFAULT_MODEL_DIR / "router_model_best.joblib"
+
+    rows: list[dict] = []
+    payloads: dict[tuple[str, str], dict] = {}
+
+    print("\n=== Part B: RF vs XGB × old-6 vs new-10 features ===")
+    print(f"data={data_mode} sample_weight={sample_weight} random_state={random_state}")
+
+    for model_kind in MODEL_KINDS:
+        for feature_set in FEATURE_SETS:
+            path, payload = train_router(
+                data_mode=data_mode,
+                test_size=test_size,
+                random_state=random_state,
+                n_estimators=n_estimators,
+                min_rows=min_rows,
+                sample_weight=sample_weight,
+                model_kind=model_kind,
+                feature_set=feature_set,
+                quiet_baselines=True,
+            )
+            metrics = payload["metrics"]
+            minority = metrics.get("minority") or {}
+            per_engine = metrics.get("per_engine") or {}
+            row = {
+                "model": model_kind,
+                "feature_set": feature_set,
+                "n_features": len(payload["feature_cols"]),
+                "overall_ranking_acc": metrics["ranking_accuracy"],
+                "minority_ranking_acc": minority.get("real_acc", float("nan")),
+                "path": str(path),
+            }
+            for eng in ENGINE_NAMES:
+                err = per_engine.get(eng) or {}
+                row[f"{eng}_mae"] = err.get("mae", float("nan"))
+                row[f"{eng}_rmse"] = err.get("rmse", float("nan"))
+            rows.append(row)
+            payloads[(model_kind, feature_set)] = payload
+
+    print("\n=== Comparison table ===")
+    print(
+        f"{'model':<5} {'feats':<5} {'n':>3} {'overall':>10} {'minority':>10} "
+        f"{'tess_MAE':>9} {'pad_MAE':>9} {'tro_MAE':>9}"
+    )
+    print("-" * 78)
+    for r in rows:
+        print(
+            f"{r['model']:<5} {r['feature_set']:<5} {r['n_features']:>3} "
+            f"{r['overall_ranking_acc'] * 100:9.2f}% "
+            f"{r['minority_ranking_acc'] * 100:9.2f}% "
+            f"{r['tesseract_mae']:9.4f} {r['paddle_mae']:9.4f} {r['trocr_mae']:9.4f}"
+        )
+
+    # Best by minority-only ranking accuracy (nan-safe).
+    valid = [r for r in rows if np.isfinite(r["minority_ranking_acc"])]
+    if not valid:
+        raise SystemExit("No valid minority ranking scores to pick a winner")
+    winner = max(valid, key=lambda r: r["minority_ranking_acc"])
+    # Tie-break: higher overall, then prefer xgb/new for novelty? Just overall then.
+    ties = [
+        r for r in valid
+        if abs(r["minority_ranking_acc"] - winner["minority_ranking_acc"]) < 1e-12
+    ]
+    if len(ties) > 1:
+        winner = max(ties, key=lambda r: (r["overall_ranking_acc"], r["n_features"]))
+
+    win_payload = payloads[(winner["model"], winner["feature_set"])]
+    win_payload["metrics"]["comparison_rows"] = rows
+    win_payload["metrics"]["comparison_winner"] = {
+        "model": winner["model"],
+        "feature_set": winner["feature_set"],
+        "minority_ranking_acc": winner["minority_ranking_acc"],
+        "overall_ranking_acc": winner["overall_ranking_acc"],
+        "reason": (
+            f"highest minority-only ranking accuracy "
+            f"({winner['minority_ranking_acc'] * 100:.2f}%) among rf/xgb × old/new"
+        ),
+    }
+    best_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(win_payload, best_path)
+
+    # Also save comparison CSV for paper plots.
+    cmp_csv = ROOT / "results" / "model_feature_comparison.csv"
+    cmp_csv.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(cmp_csv, index=False)
+
+    print(
+        f"\nWinner: model={winner['model']} feature_set={winner['feature_set']} "
+        f"({winner['n_features']} features) | "
+        f"minority={winner['minority_ranking_acc'] * 100:.2f}% | "
+        f"overall={winner['overall_ranking_acc'] * 100:.2f}%"
+    )
+    print(f"Reason: {win_payload['metrics']['comparison_winner']['reason']}")
+    print(f"Saved best model -> {best_path}")
+    print(f"Saved comparison table -> {cmp_csv}")
+    return best_path
 
 
 def main() -> None:
@@ -451,6 +624,33 @@ def main() -> None:
             "(weight = 1 / minority_fraction); saves *_weighted.joblib."
         ),
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="rf",
+        choices=MODEL_KINDS,
+        help='Base regressor: "rf" (RandomForest, default) or "xgb" (XGBoost).',
+    )
+    parser.add_argument(
+        "--feature-set",
+        "--features",
+        dest="feature_set",
+        type=str,
+        default="old",
+        choices=FEATURE_SETS,
+        help=(
+            'Feature set: "old" (6, default winning config) or "new" '
+            "(10 = old + layout features)."
+        ),
+    )
+    parser.add_argument(
+        "--compare-models",
+        action="store_true",
+        help=(
+            "Run rf/xgb × old/new on --data, print comparison table, "
+            "save best minority model as router_model_best.joblib."
+        ),
+    )
     args = parser.parse_args()
 
     if args.csv is not None:
@@ -458,6 +658,18 @@ def main() -> None:
             f"[warn] --csv is ignored; use --data {{iam,custom,combined}}. "
             f"(got --csv={args.csv})"
         )
+
+    if args.compare_models:
+        data_mode = args.data if args.data else "custom"
+        compare_model_feature_combos(
+            data_mode=data_mode,
+            test_size=args.test_size,
+            random_state=args.random_state,
+            n_estimators=args.n_estimators,
+            min_rows=args.min_rows,
+            sample_weight=True,  # paper comparison vs weighted RF baseline
+        )
+        return
 
     train_router(
         data_mode=args.data,
@@ -467,6 +679,8 @@ def main() -> None:
         n_estimators=args.n_estimators,
         min_rows=args.min_rows,
         sample_weight=args.sample_weight,
+        model_kind=args.model,
+        feature_set=args.feature_set,
     )
 
 

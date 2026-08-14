@@ -20,7 +20,10 @@ from models.paddle import run_paddle  # noqa: E402
 from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
 
-DEFAULT_MODEL = ROOT / "router" / "router_model_custom_weighted.joblib"
+# RF + original 6 features outperformed XGBoost and the 10-feature set on
+# minority-case ranking accuracy (34.88% vs 20.9-27.9%); kept as default.
+# See results/ for the 4-way comparison.
+DEFAULT_MODEL = ROOT / "router" / "router_model_best.joblib"
 DEFAULT_SIMILARITY_THRESHOLD = 0.6
 ENGINE_NAMES = ["tesseract", "paddle", "trocr"]
 ENGINE_RUNNERS = {
@@ -28,6 +31,8 @@ ENGINE_RUNNERS = {
     "paddle": run_paddle,
     "trocr": run_trocr,
 }
+# Default inference uses the winning old-6 feature set stored in the joblib
+# payload (feature_cols). This list is only a fallback if the payload omits them.
 FEATURE_COLS = [
     "blur",
     "contrast",
