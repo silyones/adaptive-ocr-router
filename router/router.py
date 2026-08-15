@@ -21,9 +21,18 @@ from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
 
 # RF + original 6 features outperformed XGBoost and the 10-feature set on
-# minority-case ranking accuracy (34.88% vs 20.9-27.9%); kept as default.
-# See results/ for the 4-way comparison.
-DEFAULT_MODEL = ROOT / "router" / "router_model_best.joblib"
+# minority-case ranking accuracy (34.88% vs 20.9-27.9%); kept as the feature set.
+# Two trained variants exist after the hyperparameter sweep:
+#   balanced            — n=200, depth=None, leaf=1, weight≈18.8 (overall 93.47%)
+#   minority_optimized  — n=100, depth=10, leaf=5, weight=40 (minority 44.19%)
+# Default inference uses "balanced" so Section 13 headline numbers stay reproducible.
+# See results/ for the 4-way comparison and the tuning grid.
+MODEL_VARIANTS = {
+    "balanced": ROOT / "router" / "router_model_balanced.joblib",
+    "minority_optimized": ROOT / "router" / "router_model_minority_optimized.joblib",
+}
+DEFAULT_VARIANT = "balanced"
+DEFAULT_MODEL = MODEL_VARIANTS[DEFAULT_VARIANT]
 DEFAULT_SIMILARITY_THRESHOLD = 0.6
 ENGINE_NAMES = ["tesseract", "paddle", "trocr"]
 ENGINE_RUNNERS = {
@@ -49,6 +58,21 @@ DEMO_IMAGES = [
     ROOT / "datasets" / "custom" / "images" / "train_0000_lighting_severe.png",
     ROOT / "datasets" / "custom" / "images" / "train_0000_noise_severe.png",
 ]
+
+
+def resolve_model_path(
+    model: Path | str | None = None,
+    variant: str = DEFAULT_VARIANT,
+) -> Path:
+    """Resolve --model (explicit path) or --model-variant to a joblib file."""
+    if model is not None:
+        return Path(model)
+    key = (variant or DEFAULT_VARIANT).strip().lower()
+    if key not in MODEL_VARIANTS:
+        raise ValueError(
+            f"Unknown model variant {variant!r}. Choose from {sorted(MODEL_VARIANTS)}"
+        )
+    return MODEL_VARIANTS[key]
 
 
 def load_router(model_path: Path | str = DEFAULT_MODEL) -> dict[str, Any]:
@@ -226,10 +250,19 @@ def main() -> None:
         help="Image path (repeatable). Default: 5 clean/degraded demo images.",
     )
     parser.add_argument(
+        "--model-variant",
+        choices=sorted(MODEL_VARIANTS),
+        default=DEFAULT_VARIANT,
+        help=(
+            'Which trained router to load: "balanced" (default, best overall CER/time) '
+            'or "minority_optimized" (best hard-case routing). Ignored if --model is set.'
+        ),
+    )
+    parser.add_argument(
         "--model",
         type=Path,
-        default=DEFAULT_MODEL,
-        help=f"Router joblib (default: {DEFAULT_MODEL.name}).",
+        default=None,
+        help="Explicit joblib path (overrides --model-variant).",
     )
     parser.add_argument(
         "--closeness-threshold",
@@ -249,8 +282,12 @@ def main() -> None:
     args = parser.parse_args()
 
     images = args.image if args.image else DEMO_IMAGES
-    payload = load_router(args.model)
-    print(f"Loaded router: {args.model}")
+    model_path = resolve_model_path(args.model, args.model_variant)
+    payload = load_router(model_path)
+    if args.model is None:
+        print(f"Loaded router: {model_path} (variant={args.model_variant})")
+    else:
+        print(f"Loaded router: {model_path}")
     print(f"closeness_threshold={args.closeness_threshold}")
     print(f"similarity_threshold={args.similarity_threshold}")
 
@@ -260,7 +297,7 @@ def main() -> None:
             continue
         result = route_image(
             img,
-            model_path=args.model,
+            model_path=model_path,
             closeness_threshold=args.closeness_threshold,
             similarity_threshold=args.similarity_threshold,
             payload=payload,

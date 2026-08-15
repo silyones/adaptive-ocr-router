@@ -67,6 +67,8 @@ router/router_model_combined.joblib
 router/router_model_custom_weighted.joblib
 router/router_model_*_weighted.joblib
 router/router_model_best.joblib
+router/router_model_balanced.joblib
+router/router_model_minority_optimized.joblib
 router/router_model_*_feat10*.joblib
 router/router_model_*_xgb*.joblib
 

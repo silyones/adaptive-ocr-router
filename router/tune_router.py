@@ -2,8 +2,8 @@
 
 Grid-searches RandomForestRegressor hyperparameters and minority sample-weight
 multipliers on the custom held-out split (test_size=0.2, random_state=42).
-Overwrites router_model_best.joblib only if minority ranking accuracy beats
-the current RF+old-6 baseline (34.88%).
+Overwrites router_model_minority_optimized.joblib only if minority ranking
+accuracy beats the current RF+old-6 baseline (34.88%).
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from router.train_router import (  # noqa: E402
 # See results/ for the 4-way comparison.
 FEATURE_COLS = list(FEATURE_COLS_OLD)
 BASELINE_MINORITY_ACC = 0.3488372093023256  # 34.88% from RF+old-6 weighted run
-BEST_MODEL_PATH = DEFAULT_MODEL_DIR / "router_model_best.joblib"
+BEST_MODEL_PATH = DEFAULT_MODEL_DIR / "router_model_minority_optimized.joblib"
 GRID_CSV = ROOT / "results" / "router_tuning_grid.csv"
 TOP8_FIG = ROOT / "results" / "fig8_rf_tuning_top8_minority.png"
 

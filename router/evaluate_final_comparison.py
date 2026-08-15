@@ -4,8 +4,11 @@ Uses the same custom held-out split as ``train_router.py --data custom``
 (test_size=0.2, random_state=42) — 720 images.
 
 Per image, each engine is run at most once; method timings use the engines that
-method would actually invoke. Checkpoints every ``--checkpoint-every`` images
-and supports ``--resume`` / ``--max-images-per-run`` (exit 42) for long runs.
+method would actually invoke. ``--both-variants`` scores the balanced and
+minority_optimized routers from that same OCR pass.
+
+Checkpoints every ``--checkpoint-every`` images and supports ``--resume`` /
+``--max-images-per-run`` (exit 42) for long runs.
 """
 
 from __future__ import annotations
@@ -34,12 +37,14 @@ from models.paddle import run_paddle  # noqa: E402
 from models.tesseract import run_tesseract  # noqa: E402
 from models.trocr import run_trocr  # noqa: E402
 from router.router import (  # noqa: E402
-    DEFAULT_MODEL,
     DEFAULT_SIMILARITY_THRESHOLD,
+    DEFAULT_VARIANT,
     ENGINE_NAMES,
     FEATURE_COLS,
+    MODEL_VARIANTS,
     fuse_outputs,
     load_router,
+    resolve_model_path,
     select_engines,
 )
 from router.train_router import (  # noqa: E402
@@ -52,15 +57,27 @@ CUSTOM_PATHS = Path(str(CUSTOM_CSV) + ".paths")
 CUSTOM_GT = ROOT / "datasets" / "custom" / "ground_truth.csv"
 CUSTOM_IMAGES = ROOT / "datasets" / "custom"
 DETAIL_CSV = ROOT / "results" / "final_comparison_detail.csv"
+DETAIL_BOTH_CSV = ROOT / "results" / "final_comparison_detail_both.csv"
 SUMMARY_CSV = ROOT / "results" / "final_comparison.csv"
+SUMMARY_BALANCED_CSV = ROOT / "results" / "final_comparison_balanced.csv"
+SUMMARY_MINORITY_CSV = ROOT / "results" / "final_comparison_minority_optimized.csv"
 
-METHODS = [
+BASE_METHODS = [
     "Tesseract-only",
     "Paddle-only",
     "TrOCR-only",
     "Run-all+majority-vote",
-    "Regression router (weighted)",
 ]
+# Back-compat label used by the original Section 13 table / make_paper_plots.
+LEGACY_ROUTER_METHOD = "Regression router (weighted)"
+
+
+def router_method_label(variant: str) -> str:
+    return f"Regression router ({variant})"
+
+
+def methods_for(variants: list[str]) -> list[str]:
+    return BASE_METHODS + [router_method_label(v) for v in variants]
 
 ENGINE_RUNNERS: dict[str, Callable[[str], dict]] = {
     "tesseract": run_tesseract,
@@ -170,7 +187,7 @@ def _metrics(gt: str, pred: str) -> tuple[float, float]:
 
 def evaluate_one_image(
     row: pd.Series,
-    payload: dict[str, Any],
+    payloads: dict[str, dict[str, Any]],
     gt_map: dict[str, str],
     closeness_threshold: float,
     similarity_threshold: float,
@@ -181,7 +198,7 @@ def evaluate_one_image(
     if gt is None:
         raise KeyError(f"No ground truth for {rel}")
 
-    # Run each engine once; reuse for all methods.
+    # Run each engine once; reuse for all methods and both router variants.
     engine_out: dict[str, dict[str, Any]] = {}
     engine_time: dict[str, float] = {}
     for name in ENGINE_NAMES:
@@ -224,46 +241,51 @@ def evaluate_one_image(
         }
     )
 
-    # Regression router (weighted): features + predict + selected engines only
     t0 = time.perf_counter()
     feats = extract_features(str(image_path))
-    feature_cols = list(payload.get("feature_cols") or FEATURE_COLS)
-    engine_names = list(payload.get("engine_names") or ENGINE_NAMES)
-    x = np.array([[float(feats[c]) for c in feature_cols]], dtype=float)
-    pred = np.asarray(payload["model"].predict(x)[0], dtype=float)
-    predicted_cer = {name: float(pred[i]) for i, name in enumerate(engine_names)}
-    chosen = select_engines(predicted_cer, closeness_threshold=closeness_threshold)
-    # Reuse already-run OCR outputs for chosen engines (same text/conf/time).
-    chosen_outputs = [engine_out[n] for n in chosen]
-    text, _fuse_info = fuse_outputs(
-        chosen_outputs,
-        similarity_threshold=similarity_threshold,
-    )
-    router_overhead = time.perf_counter() - t0
-    router_ocr_time = float(sum(engine_time[n] for n in chosen))
-    router_cer, router_wer = _metrics(gt, text)
-    rows.append(
-        {
-            "image_path": rel,
-            "method": "Regression router (weighted)",
-            "cer": router_cer,
-            "wer": router_wer,
-            "time_s": router_overhead + router_ocr_time,
-            "n_engines": len(chosen),
-            "chosen_engines": ",".join(chosen),
-        }
-    )
+    feat_elapsed = time.perf_counter() - t0
+
+    for variant, payload in payloads.items():
+        t1 = time.perf_counter()
+        feature_cols = list(payload.get("feature_cols") or FEATURE_COLS)
+        engine_names = list(payload.get("engine_names") or ENGINE_NAMES)
+        x = np.array([[float(feats[c]) for c in feature_cols]], dtype=float)
+        pred = np.asarray(payload["model"].predict(x)[0], dtype=float)
+        predicted_cer = {name: float(pred[i]) for i, name in enumerate(engine_names)}
+        chosen = select_engines(predicted_cer, closeness_threshold=closeness_threshold)
+        chosen_outputs = [engine_out[n] for n in chosen]
+        text, _fuse_info = fuse_outputs(
+            chosen_outputs,
+            similarity_threshold=similarity_threshold,
+        )
+        pred_elapsed = time.perf_counter() - t1
+        router_ocr_time = float(sum(engine_time[n] for n in chosen))
+        router_cer, router_wer = _metrics(gt, text)
+        rows.append(
+            {
+                "image_path": rel,
+                "method": router_method_label(variant),
+                "cer": router_cer,
+                "wer": router_wer,
+                "time_s": feat_elapsed + pred_elapsed + router_ocr_time,
+                "n_engines": len(chosen),
+                "chosen_engines": ",".join(chosen),
+                "variant": variant,
+            }
+        )
     return rows
 
 
-def _print_summary(detail: pd.DataFrame) -> pd.DataFrame:
+def _print_summary(detail: pd.DataFrame, methods: list[str] | None = None) -> pd.DataFrame:
+    if methods is None:
+        methods = list(detail["method"].dropna().unique())
     summary_rows = []
     print("\n=== Main results (custom test split) ===")
     print(
-        f"{'Method':<32} {'CER':>8} {'WER':>8} {'Avg Time':>10} {'Avg #Engines':>12}"
+        f"{'Method':<42} {'CER':>8} {'WER':>8} {'Avg Time':>10} {'Avg #Engines':>12}"
     )
-    print("-" * 74)
-    for method in METHODS:
+    print("-" * 84)
+    for method in methods:
         g = detail[detail["method"] == method]
         if g.empty:
             continue
@@ -280,7 +302,7 @@ def _print_summary(detail: pd.DataFrame) -> pd.DataFrame:
                 "Avg #Engines": n,
             }
         )
-        print(f"{method:<32} {cer:8.4f} {wer:8.4f} {t:10.3f}s {n:12.2f}")
+        print(f"{method:<42} {cer:8.4f} {wer:8.4f} {t:10.3f}s {n:12.2f}")
     return pd.DataFrame(summary_rows)
 
 
@@ -288,7 +310,26 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Final method comparison on custom held-out test set."
     )
-    parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--model-variant",
+        choices=sorted(MODEL_VARIANTS),
+        default=DEFAULT_VARIANT,
+        help='Router variant (default: "balanced"). Ignored with --both-variants or --model.',
+    )
+    parser.add_argument(
+        "--model",
+        type=Path,
+        default=None,
+        help="Explicit joblib path (overrides --model-variant).",
+    )
+    parser.add_argument(
+        "--both-variants",
+        action="store_true",
+        help=(
+            "Score balanced and minority_optimized from one OCR pass. Writes "
+            "final_comparison_balanced.csv and final_comparison_minority_optimized.csv."
+        ),
+    )
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--random-state", type=int, default=42)
     parser.add_argument("--closeness-threshold", type=float, default=0.05)
@@ -297,8 +338,8 @@ def main() -> None:
         type=float,
         default=DEFAULT_SIMILARITY_THRESHOLD,
     )
-    parser.add_argument("--detail-csv", type=Path, default=DETAIL_CSV)
-    parser.add_argument("--summary-csv", type=Path, default=SUMMARY_CSV)
+    parser.add_argument("--detail-csv", type=Path, default=None)
+    parser.add_argument("--summary-csv", type=Path, default=None)
     parser.add_argument("--checkpoint-every", type=int, default=50)
     parser.add_argument(
         "--max-images-per-run",
@@ -313,6 +354,21 @@ def main() -> None:
     )
     parser.add_argument("--limit", type=int, default=None, help="Cap test images.")
     args = parser.parse_args()
+
+    if args.both_variants and args.model is not None:
+        raise SystemExit("ERROR: --both-variants cannot be combined with --model")
+
+    if args.both_variants:
+        variants = ["balanced", "minority_optimized"]
+    elif args.model is not None:
+        variants = ["custom"]
+    else:
+        variants = [args.model_variant]
+
+    if args.detail_csv is None:
+        args.detail_csv = DETAIL_BOTH_CSV if args.both_variants else DETAIL_CSV
+    if args.summary_csv is None:
+        args.summary_csv = SUMMARY_CSV
 
     test_df = load_custom_test_split(args.test_size, args.random_state)
     if args.limit is not None:
@@ -334,7 +390,18 @@ def main() -> None:
         pending = pending.head(args.max_images_per_run).copy()
         print(f"This run will process up to {len(pending)} (--max-images-per-run)")
 
-    payload = load_router(args.model)
+    payloads: dict[str, dict[str, Any]] = {}
+    if args.model is not None:
+        payloads["custom"] = load_router(args.model)
+        print(f"Loaded router: {args.model}")
+        method_names = BASE_METHODS + [LEGACY_ROUTER_METHOD]
+    else:
+        for variant in variants:
+            path = resolve_model_path(variant=variant)
+            payloads[variant] = load_router(path)
+            print(f"Loaded router: {path} (variant={variant})")
+        method_names = methods_for(variants)
+
     gt_map = _load_gt_map()
     args.detail_csv.parent.mkdir(parents=True, exist_ok=True)
 
@@ -344,15 +411,19 @@ def main() -> None:
         try:
             recs = evaluate_one_image(
                 row,
-                payload=payload,
+                payloads=payloads,
                 gt_map=gt_map,
                 closeness_threshold=args.closeness_threshold,
                 similarity_threshold=args.similarity_threshold,
             )
+            if args.model is not None:
+                for rec in recs:
+                    if rec.get("method") == router_method_label("custom"):
+                        rec["method"] = LEGACY_ROUTER_METHOD
             new_rows.extend(recs)
         except Exception as exc:  # noqa: BLE001
             print(f"[error] {row['image_rel']}: {type(exc).__name__}: {exc}")
-            for method in METHODS:
+            for method in method_names:
                 new_rows.append(
                     {
                         "image_path": str(row["image_rel"]),
@@ -390,13 +461,40 @@ def main() -> None:
     ok = detail[np.isfinite(detail["cer"].to_numpy(dtype=float))].copy()
     n_images = ok["image_path"].nunique() if not ok.empty else 0
     print(f"\nDetail saved: {args.detail_csv} ({n_images} images with finite CER)")
-    summary = _print_summary(ok)
-    summary.to_csv(args.summary_csv, index=False)
-    print(f"Summary saved: {args.summary_csv}")
+
+    if args.both_variants:
+        print("\n--- balanced (headline / Section 13) ---")
+        summary_bal = _print_summary(ok, methods_for(["balanced"]))
+        summary_bal.to_csv(SUMMARY_BALANCED_CSV, index=False)
+        headline = summary_bal.copy()
+        headline["Method"] = headline["Method"].replace(
+            {router_method_label("balanced"): LEGACY_ROUTER_METHOD}
+        )
+        headline.to_csv(args.summary_csv, index=False)
+        print(f"Summary saved: {SUMMARY_BALANCED_CSV}")
+        print(f"Headline copy: {args.summary_csv}")
+        print("\n--- minority_optimized ---")
+        summary_min = _print_summary(ok, methods_for(["minority_optimized"]))
+        summary_min.to_csv(SUMMARY_MINORITY_CSV, index=False)
+        print(f"Summary saved: {SUMMARY_MINORITY_CSV}")
+    else:
+        summary = _print_summary(ok, method_names)
+        if args.model is None and variants == ["balanced"]:
+            summary["Method"] = summary["Method"].replace(
+                {router_method_label("balanced"): LEGACY_ROUTER_METHOD}
+            )
+            summary.to_csv(SUMMARY_BALANCED_CSV, index=False)
+            print(f"Summary saved: {SUMMARY_BALANCED_CSV}")
+        elif args.model is None and variants == ["minority_optimized"]:
+            summary["Method"] = summary["Method"].replace(
+                {router_method_label("minority_optimized"): LEGACY_ROUTER_METHOD}
+            )
+            summary.to_csv(SUMMARY_MINORITY_CSV, index=False)
+            print(f"Summary saved: {SUMMARY_MINORITY_CSV}")
+        summary.to_csv(args.summary_csv, index=False)
+        print(f"Summary saved: {args.summary_csv}")
 
     # Exit 42 if more work remains (for run_until_done-style wrappers)
-    remaining = len(test_df) - n_images
-    # Recount pending among original test set
     done_now = set(detail["image_path"].astype(str).unique())
     still = [p for p in test_df["image_rel"].astype(str) if p not in done_now]
     if still and args.max_images_per_run is not None:
