@@ -7,12 +7,35 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+# Core six (original) + four layout/shape features.
+FEATURE_KEYS_OLD = (
+    "blur",
+    "contrast",
+    "noise",
+    "skew",
+    "stroke_density",
+    "illumination",
+)
+FEATURE_KEYS_NEW = (
+    "text_density",
+    "avg_char_height",
+    "line_spacing_estimate",
+    "aspect_ratio",
+)
+FEATURE_KEYS = (*FEATURE_KEYS_OLD, *FEATURE_KEYS_NEW)
+
 
 def _load_gray(image_path: str) -> np.ndarray:
     image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
     if image is None:
         raise FileNotFoundError(f"Could not read image: {image_path}")
     return image
+
+
+def _binarize_ink(gray: np.ndarray) -> np.ndarray:
+    """Otsu binary with ink as foreground (255)."""
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    return binary
 
 
 def _blur(gray: np.ndarray) -> float:
@@ -49,8 +72,6 @@ def _skew(gray: np.ndarray) -> float:
     if lines is not None:
         for line in lines[:50]:
             rho, theta = line[0]
-            # Horizontal-ish lines: theta near 0 or pi; vertical near pi/2.
-            # Convert to deviation from horizontal in degrees, clipped to [-45, 45].
             angle = (theta * 180.0 / np.pi) - 90.0
             if angle < -45.0:
                 angle += 90.0
@@ -61,7 +82,6 @@ def _skew(gray: np.ndarray) -> float:
     if angles:
         return float(np.median(angles))
 
-    # Fallback: orientation of the largest text-like contour.
     contours, _ = cv2.findContours(binary, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return 0.0
@@ -69,7 +89,6 @@ def _skew(gray: np.ndarray) -> float:
     if cv2.contourArea(largest) < 10:
         return 0.0
     (_, _), (w, h), angle = cv2.minAreaRect(largest)
-    # OpenCV minAreaRect angle is in [-90, 0); normalize toward text baseline.
     if w < h:
         angle = angle + 90.0
     if angle > 45.0:
@@ -81,7 +100,7 @@ def _skew(gray: np.ndarray) -> float:
 
 def _stroke_density(gray: np.ndarray) -> float:
     """Ratio of ink pixels to total after Otsu binarization."""
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    binary = _binarize_ink(gray)
     ink = int(np.count_nonzero(binary))
     total = int(binary.size)
     return float(ink / total) if total else 0.0
@@ -92,8 +111,97 @@ def _illumination(gray: np.ndarray) -> float:
     return float(gray.mean())
 
 
-def extract_features(image_path: str) -> dict:
-    """Extract the six routing features from an image path."""
+def _char_components(binary: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (stats, areas) for character-like connected components.
+
+    Filters out the background label and tiny/huge noise blobs.
+    stats columns: cv2.CC_STAT_LEFT/TOP/WIDTH/HEIGHT/AREA
+    """
+    h, w = binary.shape[:2]
+    n_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        binary, connectivity=8
+    )
+    if n_labels <= 1:
+        return np.zeros((0, 5), dtype=np.int32), np.zeros(0, dtype=np.int32)
+
+    # Skip background (label 0).
+    stats = stats[1:]
+    areas = stats[:, cv2.CC_STAT_AREA]
+    heights = stats[:, cv2.CC_STAT_HEIGHT]
+    widths = stats[:, cv2.CC_STAT_WIDTH]
+
+    min_area = max(4, int(0.00005 * h * w))
+    max_area = int(0.25 * h * w)
+    min_h = max(2, int(0.02 * h))
+    max_h = int(0.95 * h)
+    keep = (
+        (areas >= min_area)
+        & (areas <= max_area)
+        & (heights >= min_h)
+        & (heights <= max_h)
+        & (widths >= 1)
+        & (widths <= int(0.8 * w))
+    )
+    return stats[keep], areas[keep]
+
+
+def _text_density(gray: np.ndarray) -> float:
+    """Ratio of character-like connected-component area to image area."""
+    binary = _binarize_ink(gray)
+    _stats, areas = _char_components(binary)
+    total = int(binary.size)
+    if total == 0 or len(areas) == 0:
+        return 0.0
+    return float(areas.sum() / total)
+
+
+def _avg_char_height(gray: np.ndarray) -> float:
+    """Mean bounding-box height of character-like connected components."""
+    binary = _binarize_ink(gray)
+    stats, _areas = _char_components(binary)
+    if len(stats) == 0:
+        return 0.0
+    return float(stats[:, cv2.CC_STAT_HEIGHT].mean())
+
+
+def _line_spacing_estimate(gray: np.ndarray) -> float:
+    """Mean gap between horizontal ink-density peaks (row-wise projection)."""
+    binary = _binarize_ink(gray)
+    # Row-wise ink density.
+    projection = binary.sum(axis=1).astype(np.float64)
+    if projection.size < 3 or projection.max() <= 0:
+        return 0.0
+
+    # Smooth slightly to reduce spurious peaks.
+    kernel = np.ones(5, dtype=np.float64) / 5.0
+    smooth = np.convolve(projection, kernel, mode="same")
+    thresh = 0.3 * float(smooth.max())
+
+    # Peak = local maximum above threshold.
+    peaks: list[int] = []
+    for i in range(1, len(smooth) - 1):
+        if smooth[i] >= thresh and smooth[i] >= smooth[i - 1] and smooth[i] >= smooth[i + 1]:
+            if not peaks or (i - peaks[-1]) >= 3:
+                peaks.append(i)
+            elif smooth[i] > smooth[peaks[-1]]:
+                peaks[-1] = i
+
+    if len(peaks) < 2:
+        return 0.0
+    gaps = np.diff(np.asarray(peaks, dtype=np.float64))
+    return float(gaps.mean())
+
+
+def _aspect_ratio(gray: np.ndarray) -> float:
+    """Image width / height."""
+    h, w = gray.shape[:2]
+    if h <= 0:
+        return 0.0
+    return float(w) / float(h)
+
+
+def extract_features(image_path: str) -> dict[str, float]:
+    """Extract the full routing feature vector from an image path."""
     gray = _load_gray(image_path)
     return {
         "blur": _blur(gray),
@@ -102,6 +210,10 @@ def extract_features(image_path: str) -> dict:
         "skew": _skew(gray),
         "stroke_density": _stroke_density(gray),
         "illumination": _illumination(gray),
+        "text_density": _text_density(gray),
+        "avg_char_height": _avg_char_height(gray),
+        "line_spacing_estimate": _line_spacing_estimate(gray),
+        "aspect_ratio": _aspect_ratio(gray),
     }
 
 
