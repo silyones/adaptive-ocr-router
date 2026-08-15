@@ -17,9 +17,8 @@ models/            Per-engine OCR wrappers
 router/            Dataset building, training, evaluation, inference
 fusion/            Confidence scoring and voting strategies
 evaluation/        CER / WER metrics
-app/               FastAPI service
-frontend/          UI (placeholder)
-results/           Evaluation CSV outputs (gitignored)
+docs/              Codebase / method notes
+results/           Evaluation CSV outputs and figures (gitignored)
 ```
 
 ## Hardware notes
