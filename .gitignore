@@ -45,13 +45,6 @@ datasets/IAM/ground_truth.csv
 !datasets/IAM/.gitkeep
 !datasets/IAM/load_iam.py
 
-# Custom / augmented images (regenerable)
-datasets/custom/images/
-datasets/custom/ground_truth.csv
-
-# Generated evaluation outputs
-results/*.csv
-results/*.png
 
 # Router training table / model (large / regenerable)
 router/router_training_data.csv
